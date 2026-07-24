@@ -347,7 +347,8 @@ def enable_pack(world_dir: Path, pack: dict, track_config_change=None):
     packs = []
     if path.exists():
         try:
-            packs = load_json(path)
+            from bdsAddonInstaller.core.world import read_pack_list
+            packs = read_pack_list(path)
         except Exception:
             packs = []
     if not isinstance(packs, list):
@@ -358,7 +359,7 @@ def enable_pack(world_dir: Path, pack: dict, track_config_change=None):
         "version": pack["version"],
     }
     # Update or append
-    existing_idx = next((i for i, p in enumerate(packs) if p.get("pack_id") == pack["pack_id"]), None)
+    existing_idx = next((i for i, p in enumerate(packs) if isinstance(p, dict) and p.get("pack_id") == pack["pack_id"]), None)
     if existing_idx is not None:
         packs[existing_idx] = pack_entry
     else:
@@ -389,6 +390,14 @@ def main():
 
     args = parse_args()
     DRY_RUN = args.dry_run
+
+    if not DRY_RUN and not args.inspect:
+        # Garbage collect abandoned extracts from previous crashes
+        from bdsAddonInstaller.core.transaction import _package_dir
+        import shutil
+        stale_temp = _package_dir() / ".temp" / "extracts"
+        if stale_temp.exists():
+            shutil.rmtree(stale_temp, ignore_errors=True)
 
     # Target default search root: ONE DIRECTORY LEVEL ABOVE addon_installer/
     search_root = PARENT_DIR.resolve()

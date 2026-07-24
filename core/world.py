@@ -11,7 +11,7 @@ from ..ui.terminal import (
     c_gray, c_bold, ui_badge, plural
 )
 from .manifest import (
-    load_json, manifest_display_name, version_array, clean_pack_title,
+    load_json, load_manifest, manifest_display_name, version_array, clean_pack_title,
     clean_name, safe_folder_component, title_for_pack, manifest_version_label, safe_world_name
 )
 from .transaction import safe_child_path, write_text, rollback_path, visible_folders
@@ -58,7 +58,7 @@ def get_installed_addons(server_dir: Path, world_dir: Optional[Path] = None) -> 
             if not manifest_path.exists():
                 continue
             try:
-                manifest = load_json(manifest_path)
+                manifest = load_manifest(manifest_path)
                 header = manifest.get("header", {})
                 uuid = header.get("uuid")
                 installed.append({
@@ -95,7 +95,9 @@ def get_installed_addons(server_dir: Path, world_dir: Optional[Path] = None) -> 
                 if not manifest_path.exists():
                     continue
                 try:
-                    manifest = load_json(manifest_path)
+                    manifest = load_manifest(manifest_path)
+                    if not isinstance(manifest, dict):
+                        continue
                     header = manifest.get("header", {})
                     uuid = header.get("uuid")
                     if uuid and (uuid, kind) in seen_keys:
@@ -146,7 +148,7 @@ def find_installed_pack_path(server_dir: Path, pack_id: str, kind: str, world_di
             if not manifest_path.exists():
                 continue
             try:
-                manifest = load_json(manifest_path)
+                manifest = load_manifest(manifest_path)
             except Exception:
                 continue
             if manifest.get("header", {}).get("uuid") == pack_id:
@@ -170,7 +172,7 @@ def find_installed_pack_path(server_dir: Path, pack_id: str, kind: str, world_di
             if not manifest_path.exists():
                 continue
             try:
-                manifest = load_json(manifest_path)
+                manifest = load_manifest(manifest_path)
             except Exception:
                 continue
             if manifest.get("header", {}).get("uuid") == pack_id:
@@ -257,7 +259,9 @@ def read_pack_list(path: Path) -> list:
         return []
     try:
         data = load_json(path)
-        return data if isinstance(data, list) else []
+        if isinstance(data, list):
+            return [str_or_dict for str_or_dict in data if isinstance(str_or_dict, dict)]
+        return []
     except Exception as e:
         log.warning("Cannot read pack JSON %s: %s", path, e)
         return []
@@ -426,7 +430,7 @@ def normalize_world_local_pack_folders(world_dir: Path, source_name=None):
             if not manifest_path.exists():
                 continue
             try:
-                manifest = load_json(manifest_path)
+                manifest = load_manifest(manifest_path)
             except Exception as e:
                 log.warning("Cannot read world-local pack manifest %s: %s", manifest_path, e)
                 continue

@@ -40,6 +40,17 @@ def load_json(path: Path):
     return parse_json_string(raw)
 
 
+def load_manifest(path: Path) -> dict:
+    """Load JSON manifest, ensuring the response is always a dictionary. Returns empty dict on failure/mismatch."""
+    try:
+        data = load_json(path)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
 def version_array(version):
     """Safely convert any version input (list, string with suffixes, int, etc.) into a 3-element numeric list [X, Y, Z]."""
     if isinstance(version, list):

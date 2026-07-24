@@ -18,8 +18,9 @@ log = logging.getLogger("bedrock_addon")
 def is_within_dir(base: Path, target: Path) -> bool:
     """Check that target stays inside base after resolving paths."""
     try:
-        return os.path.commonpath([str(base.resolve()), str(target.resolve())]) == str(base.resolve())
-    except ValueError:
+        target.resolve().relative_to(base.resolve())
+        return True
+    except (ValueError, RuntimeError):
         return False
 
 

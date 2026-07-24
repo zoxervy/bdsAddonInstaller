@@ -60,7 +60,10 @@ def is_pack_name(name: str) -> bool:
 def parse_manifest_bytes(source_label: str, data: bytes):
     try:
         raw = data.decode("utf-8-sig", errors="replace")
-        return parse_json_string(raw)
+        manifest = parse_json_string(raw)
+        if not isinstance(manifest, dict):
+            raise ValueError(f"Manifest must be a JSON object, got {type(manifest).__name__}")
+        return manifest
     except Exception as e:
         ui_status("warn", f"Skip invalid manifest: {source_label} ({e})")
         log.warning("Skip invalid manifest %s: %s", source_label, e)
@@ -168,13 +171,14 @@ def process_nested_archives(directory: Path, max_depth: int = 10) -> None:
 
 
 def temp_extract_dir(archive: Path) -> Path:
-    """Local extract folder: .temp-addonInstaller/<addon-name>."""
-    temp_root = Path.cwd() / ".temp-addonInstaller"
+    """Local extract folder: bdsAddonInstaller/.temp/extracts/<addon-name>."""
+    from .transaction import _package_dir
+    temp_root = _package_dir() / ".temp" / "extracts"
     temp_root.mkdir(parents=True, exist_ok=True)
     name = clean_name(archive.name)
     dest = safe_child_path(temp_root, name, name)
     if dest.exists():
-        shutil.rmtree(dest)
+        shutil.rmtree(dest, ignore_errors=True)
     dest.mkdir(parents=True, exist_ok=True)
     return dest
 
