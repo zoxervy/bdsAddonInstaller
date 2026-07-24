@@ -628,17 +628,51 @@ def group_uninstall_candidates(candidates: list):
 def disable_pack_in_world(world_dir: Path, pack: dict, track_config_change=None, dry_run: bool = False):
     if not pack.get("pack_id"):
         return False
+
+    pack_world_dir = pack.get("world_dir")
+    if pack_world_dir and str(pack_world_dir.resolve()) != str(world_dir.resolve()):
+        return False
+
+    if not pack_world_dir:
+        folder_name = "resource_packs" if pack["kind"] == "rp" else "behavior_packs"
+        local_base = world_dir / folder_name
+        if local_base.exists():
+            for p_dir in local_base.iterdir():
+                if not p_dir.is_dir(): continue
+                manifest = p_dir / "manifest.json"
+                if manifest.exists():
+                    try:
+                        from .manifest import load_json
+                        m = load_json(manifest)
+                        if m.get("header", {}).get("uuid") == pack["pack_id"]:
+                            return False
+                    except Exception:
+                        pass
+
     file_name = "world_resource_packs.json" if pack["kind"] == "rp" else "world_behavior_packs.json"
     path = world_dir / file_name
     if not path.exists():
         return False
     packs = read_pack_list(path)
     original_len = len(packs)
-    packs = [p for p in packs if p.get("pack_id") != pack["pack_id"]]
-    if len(packs) < original_len:
+
+    from .manifest import version_array
+    pack_version = version_array(pack.get("version"))
+
+    new_packs = []
+    for p in packs:
+        if p.get("pack_id") != pack["pack_id"]:
+            new_packs.append(p)
+        else:
+            p_version = version_array(p.get("version"))
+            if p_version != pack_version:
+                new_packs.append(p)
+
+    if len(new_packs) < original_len:
         log.info("Remove from %s: %s", path.name, pack["name"])
-        new_content = json.dumps(packs, indent=2) + "\n"
+        new_content = json.dumps(new_packs, indent=2) + "\n"
         if not dry_run:
+            from .transaction import write_text
             backup = write_text(path, new_content)
             if track_config_change:
                 track_config_change(path, backup)
