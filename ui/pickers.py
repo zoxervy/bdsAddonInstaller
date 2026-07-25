@@ -239,28 +239,12 @@ def choose_server_dir(default_search_root: Path) -> Path:
                 print(c_divider("Available Bedrock server folders"))
                 for idx, folder in enumerate(folders, 1):
                     try:
-                        from bdsAddonInstaller.core.world import _is_builtin_pack, addon_group_key_from_name
-                        from bdsAddonInstaller.core.manifest import load_json, manifest_display_name
-                        addons = set()
-                        for folder_name in ("resource_packs", "behavior_packs"):
-                            base = folder / folder_name
-                            if not base.exists():
-                                continue
-                            for pack_dir in base.iterdir():
-                                if not (pack_dir.is_dir() and not _is_builtin_pack(pack_dir.name)
-                                        and (pack_dir / "manifest.json").exists()):
-                                    continue
-                                try:
-                                    mf = load_json(pack_dir / "manifest.json")
-                                    name = manifest_display_name(pack_dir, mf) or pack_dir.name
-                                    key = addon_group_key_from_name(name, mf.get("header", {}).get("uuid") or pack_dir.name.lower())
-                                except Exception:
-                                    key = pack_dir.name.lower()
-                                addons.add(key)
-                        if addons:
-                            count_str = c_cyan(f"({len(addons)} addon{'s' if len(addons) != 1 else ''} installed)")
+                        from bdsAddonInstaller.core.world import get_installed_addons
+                        packs = get_installed_addons(folder)
+                        if packs:
+                            count_str = c_cyan(f"({len(packs)} pack{'s' if len(packs) != 1 else ''} found on disk)")
                         else:
-                            count_str = c_gray("(no addons)")
+                            count_str = c_gray("(no packs found)")
                     except Exception:
                         count_str = ""
                     ui_option(str(idx), f"{folder.name}  {count_str}")
@@ -677,6 +661,92 @@ def choose_addons_text(candidates):
         if not ok:
             ui_status("warn", f"Choose numbers between 1 and {len(candidates)}, 'a' (all), or Enter.")
     return [candidates[i - 1] for i in sorted(selected)]
+
+
+def render_toggle_state_picker(entries, selected, cursor):
+    clear_screen()
+    ui_menu("Enable / Disable Packs in World", [
+        ("Total", plural(len(entries), "pack on server disk")),
+        ("Enabled", plural(len(selected), "pack currently ACTIVE in world")),
+        ("Tip", "[✔] ON = Loaded in game | [ ] OFF = Stably preserved on disk"),
+    ])
+    print()
+    for i, item in enumerate(entries):
+        label = f"[{item['kind'].upper().center(2)}] {item['name']} v{item.get('version', 'unknown')} {'[ EMBEDDED IN WORLD ]' if item.get('source') == 'local' else '[ ON DISK (GLOBAL) ]'}"
+        ui_checkbox_row(i + 1, label, i in selected, i == cursor)
+    print()
+    ui_help("↑/↓ move", "Space toggle ON/OFF", "Enter save configuration")
+    ui_help("a all ON", "c clear (all OFF)", "q cancel / exit without changes")
+
+
+def toggle_packs_keyboard(entries):
+    cursor = 0
+    selected = {i for i, item in enumerate(entries) if item.get("currently_enabled")}
+    while True:
+        render_toggle_state_picker(entries, selected, cursor)
+        key = get_key()
+        if key == "up":
+            cursor = (cursor - 1) % len(entries)
+        elif key == "down":
+            cursor = (cursor + 1) % len(entries)
+        elif key == "space":
+            if cursor in selected:
+                selected.remove(cursor)
+            else:
+                selected.add(cursor)
+        elif key == "enter":
+            print()
+            return sorted(list(selected)), True
+        elif key == "a":
+            selected = set(range(len(entries)))
+        elif key == "c":
+            selected.clear()
+        elif key == "q":
+            print()
+            return sorted(list(selected)), False
+
+
+def toggle_packs_text(entries):
+    selected = {i for i, item in enumerate(entries) if item.get("currently_enabled")}
+    while True:
+        ui_menu("Enable / Disable Packs in World", [
+            ("Total", plural(len(entries), "pack on server disk")),
+            ("Enabled", plural(len(selected), "pack currently ACTIVE in world")),
+            ("Tip", "[✔] ON = Loaded in game | [ ] OFF = Stably preserved on disk"),
+        ])
+        for i, item in enumerate(entries):
+            label = f"[{item['kind'].upper().center(2)}] {item['name']} v{item.get('version', 'unknown')} {'[ EMBEDDED IN WORLD ]' if item.get('source') == 'local' else '[ ON DISK (GLOBAL) ]'}"
+            ui_checkbox_row(i + 1, label, i in selected)
+        print()
+        ui_kv("Input", "Toggle numbers (e.g. 1 or 2,4), a (all ON), c (all OFF), or Enter (Save)")
+        choice = ask("Toggle packs", "")
+        if choice == "":
+            return sorted(list(selected)), True
+        if choice.lower() == "q":
+            return sorted(list(selected)), False
+        if choice.lower() == "a":
+            selected = set(range(len(entries)))
+            continue
+        if choice.lower() == "c":
+            selected.clear()
+            continue
+        for part in [p.strip() for p in choice.split(",") if p.strip()]:
+            if part.isdigit():
+                idx = int(part) - 1
+                if 0 <= idx < len(entries):
+                    if idx in selected:
+                        selected.remove(idx)
+                    else:
+                        selected.add(idx)
+
+
+def choose_toggle_enabled_state(entries):
+    if sys.stdin.isatty():
+        try:
+            return toggle_packs_keyboard(entries)
+        except Exception:
+            pass
+    return toggle_packs_text(entries)
 
 
 def choose_archives(server_dir: Path, default_search_root: Path, world_dir=None) -> list:

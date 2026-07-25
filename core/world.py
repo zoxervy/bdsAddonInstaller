@@ -279,6 +279,71 @@ def get_world_enabled_pack_ids(world_dir: Path) -> set:
     return enabled
 
 
+def read_world_config_uuids(world_dir: Path) -> set:
+    return get_world_enabled_pack_ids(world_dir)
+
+
+def unregister_from_world(world_dir: Path, target_tuples: set, dry_run: bool = False) -> int:
+    changed_files = 0
+    for kind, file_path in world_pack_paths(world_dir).items():
+        if not file_path.exists():
+            continue
+        entries = read_pack_list(file_path)
+        new_entries = [e for e in entries if (e.get("pack_id"), kind) not in target_tuples]
+        if len(new_entries) != len(entries):
+            log.info("Disabling %d items from %s", len(entries) - len(new_entries), file_path.name)
+            if not dry_run:
+                save_json_safe_with_backup(file_path, new_entries)
+            changed_files += 1
+    return changed_files
+
+
+def register_into_world(world_dir: Path, packs_to_enable: list, dry_run: bool = False) -> int:
+    paths = world_pack_paths(world_dir)
+    changed_files = 0
+    for kind, file_path in paths.items():
+        existing = read_pack_list(file_path)
+        existing_ids = {item.get("pack_id") for item in existing}
+        added = False
+        for pack in packs_to_enable:
+            if pack["kind"] == kind and pack.get("pack_id") and pack.get("pack_id") not in existing_ids:
+                existing.append({
+                    "pack_id": pack["pack_id"],
+                    "version": pack.get("version", [1, 0, 0])
+                })
+                added = True
+        if added:
+            if not dry_run:
+                save_json_safe_with_backup(file_path, existing)
+            changed_files += 1
+    return changed_files
+
+
+def set_world_enabled_packs(world_dir: Path, enable_pack_records: list, disable_pack_ids: set, dry_run: bool = False):
+    """Enable or disable packs directly in world pack JSON without modifying files on disk."""
+    from .manifest import version_array
+    from .installer import save_json_safe
+    changed = False
+    for kind, file_path in world_pack_paths(world_dir).items():
+        existing = read_pack_list(file_path) if file_path.exists() else []
+        original = list(existing)
+        # Remove disabled packs
+        existing = [e for e in existing if e.get("pack_id") not in disable_pack_ids]
+        # Append newly enabled packs
+        existing_ids = {e.get("pack_id") for e in existing}
+        for prec in enable_pack_records:
+            if prec.get("kind") == kind and prec.get("pack_id") not in existing_ids:
+                existing.append({
+                    "pack_id": prec["pack_id"],
+                    "version": version_array(prec.get("version"))
+                })
+        if existing != original:
+            if not dry_run:
+                save_json_safe(file_path, existing)
+            changed = True
+    return changed
+
+
 
 def pack_folder_name(pack_dir, manifest, kind=None, source_name=None):
     name = title_for_pack(Path(pack_dir), manifest, source_name)
@@ -456,31 +521,56 @@ def print_installed_addon_overview(server_dir: Path, world_dir: Optional[Path] =
     print()
     if not installed:
         from ..ui.terminal import ui_panel
-        ui_panel("Current addon status", [
+        ui_panel("🌍 Active Packs in World", [
             f"{ui_badge('WARN', 'warn')} No installed addons found in behavior_packs/resource_packs.",
             ("Next", "Choose Install addon to add packs to a world."),
         ], kind="warn")
         return
 
+    from ..ui.terminal import ui_panel, c_gray
+    rows = []
+    active_uuids = set()
     if world_dir:
         rows = world_ordered_addon_rows(server_dir, world_dir)
+        for row in rows:
+            for item in row.get("items", {}).values():
+                if item.get("pack_id"):
+                    active_uuids.add(item["pack_id"])
+
         if rows:
-            from ..ui.terminal import ui_panel, c_gray
-            ui_panel("Current addon status", [
+            ui_panel("🌍 Active Packs Enabled in World", [
                 ("World", f"{world_dir.name}  {c_gray('(active — from server.properties)')}"),
-                ("Showing", "addons enabled in this world, saved load order"),
-                ("Tip", "Number 1 is first entry in world pack JSON"),
+                ("Status", c_gray("These packs are currently enabled and loaded in game:")),
             ], kind="ok")
             for index, row in enumerate(rows, 1):
                 kind_text = addon_kind_label(row["items"])
                 print(f"  {ui_badge(str(index), 'muted')} {kind_text} {row['name']}{format_group_versions(row)}{source_suffix_for_items(row['items'])}")
-            return
-        from ..ui.terminal import ui_panel, c_gray
-        ui_panel("Current addon status", [
-            ("World", f"{world_dir.name}  {c_gray('(active — from server.properties)')}"),
-            f"{ui_badge('WARN', 'warn')} No enabled pack entries found in this world.",
-            ("Next", "Choose Install addon to enable packs."),
-        ], kind="warn")
+        else:
+            ui_panel("🌍 Active Packs Enabled in World", [
+                ("World", f"{world_dir.name}  {c_gray('(active — from server.properties)')}"),
+                f"{ui_badge('WARN', 'warn')} No enabled pack entries found in this world.",
+                ("Next", "Choose Install addon to enable packs."),
+            ], kind="warn")
+
+    # Show available packs on disk that are NOT currently enabled in this world
+    inactive_groups = {}
+    for pack in installed:
+        uuid = pack.get("pack_id")
+        if uuid and uuid in active_uuids:
+            continue
+        name = pack["name"]
+        group = inactive_groups.setdefault(name, {"name": name, "items": {}})
+        group["items"][pack["kind"]] = pack
+
+    if inactive_groups:
+        print()
+        ui_panel("📦 Available Addons on Disk (Not Enabled in World)", [
+            ("Status", c_gray("Found in behavior_packs/ / resource_packs/ but ignored by Minecraft.")),
+            ("Action", "Select " + c_gray("[ 1 ] Install Addon") + " to enable them without duplicates."),
+        ])
+        for index, group in enumerate(sorted(inactive_groups.values(), key=lambda x: x["name"].lower()), 1):
+            kind_text = addon_kind_label(group["items"])
+            print(f"  {ui_badge('-', 'muted')} {kind_text} {group['name']}{format_group_versions(group)}{source_suffix_for_items(group['items'])}")
 
 
 def addon_group_label(group):
