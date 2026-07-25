@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Optional
 
 from ..ui.terminal import (
-    c_gray, c_bold, ui_badge, plural
+    c_gray, c_bold, ui_badge, plural, ui_panel
 )
 from .manifest import (
     load_json, load_manifest, manifest_display_name, version_array, clean_pack_title,
@@ -17,6 +17,14 @@ from .manifest import (
 from .transaction import safe_child_path, write_text, rollback_path, visible_folders
 
 log = logging.getLogger("bedrock_addon")
+
+
+def save_json_safe_with_backup(path: Path, data, dry_run: bool = False):
+    """Write JSON data to path, creating a backup of the existing file first."""
+    import json as _json
+    text = _json.dumps(data, indent=2) + "\n"
+    write_text(path, text, dry_run=dry_run)
+
 
 _EXACT_BUILTIN_NAMES = {
     "vanilla", "chemistry", "editor",
@@ -322,7 +330,6 @@ def register_into_world(world_dir: Path, packs_to_enable: list, dry_run: bool = 
 def set_world_enabled_packs(world_dir: Path, enable_pack_records: list, disable_pack_ids: set, dry_run: bool = False):
     """Enable or disable packs directly in world pack JSON without modifying files on disk."""
     from .manifest import version_array
-    from .installer import save_json_safe
     changed = False
     for kind, file_path in world_pack_paths(world_dir).items():
         existing = read_pack_list(file_path) if file_path.exists() else []
@@ -339,7 +346,7 @@ def set_world_enabled_packs(world_dir: Path, enable_pack_records: list, disable_
                 })
         if existing != original:
             if not dry_run:
-                save_json_safe(file_path, existing)
+                save_json_safe_with_backup(file_path, existing)
             changed = True
     return changed
 
@@ -520,14 +527,29 @@ def print_installed_addon_overview(server_dir: Path, world_dir: Optional[Path] =
     installed = get_installed_addons(server_dir, world_dir=world_dir)
     print()
     if not installed:
-        from ..ui.terminal import ui_panel
-        ui_panel("🌍 Active Packs in World", [
-            f"{ui_badge('WARN', 'warn')} No installed addons found in behavior_packs/resource_packs.",
-            ("Next", "Choose Install addon to add packs to a world."),
-        ], kind="warn")
+        level_name = "Not set"
+        prop_path = server_dir / "server.properties"
+        if prop_path.exists():
+            for line in prop_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("level-name="):
+                    level_name = line.split("=", 1)[1].strip()
+                    break
+        if world_dir:
+            is_active_props = (world_dir.name == level_name or (world_dir.name.casefold() == level_name.casefold()))
+            status_text = "currently used on server.properties" if is_active_props else "not currently used on server.properties"
+            ui_panel("🌍 Active Packs Enabled in World", [
+                ("Selected world", c_bold(world_dir.name)),
+                ("Status", c_gray(status_text)),
+                f"{ui_badge('WARN', 'warn')} No addons are currently installed on this server to manage.",
+                ("Next Step", "Choose option [1] (Install & Enable) to add new addon pack archives first."),
+            ], kind="warn")
+        else:
+            ui_panel("🌍 Active Packs Enabled in World", [
+                f"{ui_badge('WARN', 'warn')} No installed addons found in behavior_packs/resource_packs.",
+                ("Next Step", "Choose option [1] (Install & Enable) to add new addon pack archives first."),
+            ], kind="warn")
         return
 
-    from ..ui.terminal import ui_panel, c_gray
     rows = []
     active_uuids = set()
     if world_dir:
@@ -537,17 +559,30 @@ def print_installed_addon_overview(server_dir: Path, world_dir: Optional[Path] =
                 if item.get("pack_id"):
                     active_uuids.add(item["pack_id"])
 
+        # Check if selected world matches server.properties level-name
+        level_name = "Not set"
+        prop_path = server_dir / "server.properties"
+        if prop_path.exists():
+            for line in prop_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("level-name="):
+                    level_name = line.split("=", 1)[1].strip()
+                    break
+
+        is_active_props = (world_dir.name == level_name or (world_dir.name.casefold() == level_name.casefold()))
+        status_text = "currently used on server.properties" if is_active_props else "not currently used on server.properties"
+
         if rows:
             ui_panel("🌍 Active Packs Enabled in World", [
-                ("World", f"{world_dir.name}  {c_gray('(active — from server.properties)')}"),
-                ("Status", c_gray("These packs are currently enabled and loaded in game:")),
+                ("Selected world", c_bold(world_dir.name)),
+                ("Status", c_gray(status_text)),
             ], kind="ok")
             for index, row in enumerate(rows, 1):
                 kind_text = addon_kind_label(row["items"])
                 print(f"  {ui_badge(str(index), 'muted')} {kind_text} {row['name']}{format_group_versions(row)}{source_suffix_for_items(row['items'])}")
         else:
             ui_panel("🌍 Active Packs Enabled in World", [
-                ("World", f"{world_dir.name}  {c_gray('(active — from server.properties)')}"),
+                ("Selected world", c_bold(world_dir.name)),
+                ("Status", c_gray(status_text)),
                 f"{ui_badge('WARN', 'warn')} No enabled pack entries found in this world.",
                 ("Next", "Choose Install addon to enable packs."),
             ], kind="warn")

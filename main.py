@@ -10,6 +10,7 @@ import os
 import shutil
 import sys
 from pathlib import Path
+from typing import Optional
 
 # Fix python import path to allow running as `python3 addon_installer/main.py`
 INSTALLER_DIR = Path(__file__).resolve().parent
@@ -18,7 +19,7 @@ if str(PARENT_DIR) not in sys.path:
     sys.path.insert(0, str(PARENT_DIR))
 
 from bdsAddonInstaller.ui.terminal import (
-    c_bold, c_cyan, c_divider, c_err, c_gray, c_green, c_info, c_ok, c_warn, c_yellow,
+    c_bold, c_cyan, c_divider, c_err, c_gray, c_green, c_info, c_ok, c_red, c_warn, c_yellow,
     enable_colors, is_exit_choice, plural, print_progress, short_path,
     ui_badge, ui_banner, ui_kv, ui_option, ui_pack_presence, ui_panel, ui_phase,
     ui_status, ui_step, ui_subitem, ask, yes_no
@@ -107,7 +108,6 @@ def print_server_info(server_dir: Path) -> None:
         ("Binary", server_binary_path(server_dir).name),
         ("Version", format_server_version(server_dir)),
         ("Active World", f"{c_bold(level_name)} ({plural(world_count, 'world')} available)"),
-        ("Packs on Disk", f"{plural(len(installed), 'pack')} ({bp_count} BP, {rp_count} RP)"),
     ]
     ui_panel("🎮 Server Dashboard Summary", rows, kind="ok")
 
@@ -151,8 +151,15 @@ def process_archive(
                 log.warning("Skip invalid manifest %s in %s: %s", manifest_name, archive, e)
         return installed, []
 
-    ui_phase("Extract archive", f"{size_mb:.1f} MB")
-    tmp = extract_archive_to_temp(archive)
+    from bdsAddonInstaller.ui.animations import Spinner
+    extract_spinner = Spinner(f"Extract archive {size_mb:.1f} MB", style="lines" if os.name == "nt" else "dots").start()
+    try:
+        tmp = extract_archive_to_temp(archive)
+        extract_spinner.stop(f"Extracted archive {size_mb:.1f} MB")
+    except Exception as e:
+        extract_spinner.stop(f"Extract failed: {e}", symbol="✗", color_func=c_red)
+        raise
+
     installed = []
     imported_worlds = []
     try:
@@ -412,21 +419,27 @@ def main():
 
     ui_banner(log_file, DRY_RUN, args.force_delete)
 
-    # Step 1: Choose server (Default root is parent directory)
-    ui_step(1, "Choose server", f"Default root: {search_root.name}/")
+    # Step 1: Choose server (Default root is parent directory) and Target World
+    ui_step(1, "Choose server & world", f"Default root: {search_root.name}/")
     server_dir = choose_server_dir(search_root)
     ui_status("ok", f"Server selected: {server_dir}")
     print_server_info(server_dir)
 
+    print()
+    ui_kv("Next Step", "Select the specific game world you want to manage addons in:")
+    selected_world_dir = choose_world(server_dir, [], dry_run=DRY_RUN)
+    ui_status("ok", f"World selected: {selected_world_dir.name}")
+
     while True:
         # Step 2: Choose action
         ui_step(2, "Choose action")
-        print_installed_addon_overview(server_dir, default_world_dir(server_dir))
+        print_installed_addon_overview(server_dir, selected_world_dir)
         print()
-        ui_option("1", "📥  Install & Enable", "import archive files and activate them in a world")
-        ui_option("2", "⚡  Enable / Disable", "quickly turn on/off installed server packs in world")
-        ui_option("3", "🗑️   Uninstall Addon", "remove world refs and delete / backup pack folders")
-        ui_option("4", "🔄  Reorder Load Order", "adjust BP/RP priority in game world")
+        ui_option("1", "📥  Install & Enable", f"import archive files and activate them directly in {selected_world_dir.name}")
+        ui_option("2", "⚡  Enable / Disable", f"quickly turn on/off installed server packs in {selected_world_dir.name}")
+        ui_option("3", "🗑️   Uninstall Addon", f"remove pack references from {selected_world_dir.name} and delete / backup pack folders")
+        ui_option("4", "🔄  Reorder Load Order", f"adjust BP/RP priority cleanly inside {selected_world_dir.name}")
+        ui_option("5", "🌐  Switch World", "switch target management to a different game world folder")
         ui_option("0", "❌  Exit", "close application")
 
         action_choice = ask("Choose action", "1", allow_exit=False)
@@ -434,34 +447,36 @@ def main():
             warn_cancelled()
             return
 
+        if action_choice == "5":
+            print()
+            ui_kv("Action", "Selecting a new game world...")
+            selected_world_dir = choose_world(server_dir, [], dry_run=DRY_RUN)
+            ui_status("ok", f"Active editing switched to: {selected_world_dir.name}")
+            continue
+
         if action_choice == "2":
-            toggle_addon_state_flow(server_dir)
+            toggle_addon_state_flow(server_dir, selected_world_dir)
             continue
 
         if action_choice == "3":
-            uninstall_addon_flow(server_dir, force_delete=args.force_delete)
+            uninstall_addon_flow(server_dir, selected_world_dir, force_delete=args.force_delete) # type: ignore
             continue
 
         if action_choice == "4":
-            reorder_addon_flow(server_dir)
+            reorder_addon_flow(server_dir, selected_world_dir)
             continue
 
         if action_choice != "1":
-            ui_status("warn", "Invalid option choice. Please choose from 0-4.")
+            ui_status("warn", "Invalid option choice. Please choose from 0 to 5.")
             continue
 
         if not DRY_RUN:
             ui_kv("Tip", "Run with --dry-run first when installing unknown addons.")
         break
 
-    # Step 3: Choose target world
-    ui_step(3, "Choose world", "Select the world where addons will be enabled.")
-    world_dir = choose_world(server_dir, [], dry_run=DRY_RUN)
-    ui_status("ok", f"World selected: {world_dir.name}")
-
-    # Step 4: Choose addons
-    ui_step(4, "Choose addons", "Select one or more .mcpack/.mcaddon/.mctemplate/.zip/.tar.* files.")
-    archives = choose_archives(server_dir, search_root, world_dir=world_dir)
+    # Step 3: Choose addons to import
+    ui_step(3, "Choose addons to install", f"Select files (.mcpack, .mcaddon, .zip) to enable into [{selected_world_dir.name}].")
+    archives = choose_archives(server_dir, search_root, world_dir=selected_world_dir)
     if not archives:
         warn_no_selection()
         return
@@ -474,11 +489,11 @@ def main():
     total_archives = len(archives)
 
     try:
-        # Step 5: Process install
-        ui_step(5, "Install", f"Processing {plural(total_archives, 'archive')}.")
+        # Step 4: Process install
+        ui_step(4, "Install", f"Processing {plural(total_archives, 'archive')}.")
         batch_context = build_archive_batch_context(archives, server_dir)
         print_archive_batch_overview(batch_context, total_archives)
-        conflicts = scan_install_conflicts(archives, server_dir, batch_context, world_dir=world_dir)
+        conflicts = scan_install_conflicts(archives, server_dir, batch_context, world_dir=selected_world_dir)
         print_install_conflicts(conflicts)
         if not confirm_install_conflicts(conflicts):
             ui_status("warn", "Install cancelled - no files were copied.")
@@ -513,11 +528,11 @@ def main():
                 path = imported_world_path(w)
                 ui_option(str(i), path.name, str(path))
             if yes_no("Switch to an imported world template?", False):
-                world_dir = choose_world(server_dir, imported_worlds, dry_run=DRY_RUN)
-                ui_status("ok", f"World switched to: {world_dir.name}")
+                selected_world_dir = choose_world(server_dir, imported_worlds, dry_run=DRY_RUN)
+                ui_status("ok", f"World switched to: {selected_world_dir.name}")
 
-        # Step 6: Enable packs in world
-        ui_step(6, "Enable packs")
+        # Step 5: Enable packs in world
+        ui_step(5, "Enable packs")
         for pack in installed:
             kind_label = "RP" if pack["kind"] == "rp" else "BP"
             json_file = "world_resource_packs.json" if pack["kind"] == "rp" else "world_behavior_packs.json"
@@ -525,7 +540,7 @@ def main():
             def track_config_change(path, backup):
                 config_changes.append((path, backup))
 
-            enable_pack(world_dir, pack, track_config_change)
+            enable_pack(selected_world_dir, pack, track_config_change)
             ui_status("ok", f"[{kind_label}] {pack['name']} -> {json_file}")
 
         if any(pack["kind"] == "rp" for pack in installed):
@@ -537,8 +552,8 @@ def main():
                     set_texturepack_required(server_dir, track_texturepack_change)
                     ui_status("ok", "texturepack-required=true")
 
-        # Step 7: Summary
-        ui_step(7, "Summary")
+        # Step 6: Summary
+        ui_step(6, "Summary")
         dep_missing = check_dependencies(installed, get_installed_addons(server_dir) + installed)
         print_install_dashboard(archive_results, dep_missing, dry_run=DRY_RUN)
         print(c_divider())
@@ -553,21 +568,29 @@ def main():
         raise
 
 
-def toggle_addon_state_flow(server_dir: Path):
+def toggle_addon_state_flow(server_dir: Path, world_dir: Optional[Path] = None):
     from bdsAddonInstaller.ui.pickers import choose_existing_world
     from bdsAddonInstaller.core.world import get_installed_addons, read_world_config_uuids, addon_group_key_from_name, addon_display_name, addon_kind_label, format_group_versions
-    world_dir = choose_existing_world(server_dir)
+    if not world_dir:
+        world_dir = choose_existing_world(server_dir)
     if not world_dir:
         return
 
     installed = get_installed_addons(server_dir, world_dir=world_dir)
     if not installed:
-        ui_status("warn", "No available packs found on disk at all to easily toggle.")
+        print()
+        ui_panel("⚡ Fast Pack State Switches (Paired BP & RP)", [
+            ("Status", "No installed addons exist on this server to enable or disable."),
+            ("What happened?", f"We searched in {server_dir.name} and inside {world_dir.name}, but zero Resource/Behavior packs were found on disk."),
+            ("How to Fix", "Return to the main menu and pick option [1] (Install & Enable) to import some .mcpack or .mcaddon archives first!")
+        ], kind="warn")
+        print()
+        ask("Press [Enter] to return to the main menu...", "", allow_exit=True)
         return
 
     enabled_uuids = read_world_config_uuids(world_dir)
     ui_panel("⚡ Fast Pack State Switches (Paired BP & RP)", [
-        ("Information", "Type numbers separated by comma (e.g. 1,3) to toggle state cleanly."),
+        ("Information", f"Managing target world: [{world_dir.name}]. Type numbers separated by comma (e.g. 1,3) to toggle state cleanly."),
         ("Status Icon", "🟢 [ON] = Enabled in World | ⚫ [OFF] = Sitting on Storage disk"),
         ("Paired Addon", "Toggling a paired number activates / deactivates BOTH Behavior + Resource pack simultaneously!")
     ], kind="info")
@@ -586,7 +609,7 @@ def toggle_addon_state_flow(server_dir: Path):
         grp_name = min(grp["names"], key=lambda v: (len(v), v.lower()))
         items = grp["items"]
         is_active = any((pack.get("pack_id"), kind) in enabled_uuids for kind, pack in items.items())
-        status_tag = c_accent("     🟢 ENABLED ") if is_active else c_gray("  ⚫ DISABLED")
+        status_tag = c_green("     🟢 ENABLED ") if is_active else c_gray("  ⚫ DISABLED")
         kind_text = addon_kind_label(items)
         ver_text = format_group_versions(grp)
         print(f"  [ {idx:2d} ] {status_tag} ── {kind_text} {grp_name}{ver_text}")
@@ -627,14 +650,22 @@ def toggle_addon_state_flow(server_dir: Path):
         ui_status("muted", "No functional updates applied.")
 
 
-def reorder_addon_flow(server_dir: Path):
+def reorder_addon_flow(server_dir: Path, world_dir: Optional[Path] = None):
     from bdsAddonInstaller.ui.pickers import choose_existing_world, reorder_packs_keyboard, reorder_packs_text
-    world_dir = choose_existing_world(server_dir)
+    if not world_dir:
+        world_dir = choose_existing_world(server_dir)
     if not world_dir:
         return
     entries = combined_world_reorder_entries(server_dir, world_dir)
     if not entries:
-        ui_status("warn", f"No world pack JSON entries found in {world_dir.name}.")
+        print()
+        ui_panel("🔄 Reorder Load Order Priority", [
+            ("Status", f"Zero enabled addon entries exist in world [{world_dir.name}]."),
+            ("Explanation", "You can only reorder priority for addons that have already been attached and activated in this game world!"),
+            ("How to Fix", "Select option [1] (Install & Enable) to add mods or option [2] (Enable / Disable) to turn on existing server packs in this world first.")
+        ], kind="warn")
+        print()
+        ask("Press [Enter] to return to the main menu...", "", allow_exit=True)
         return
     if sys.stdin.isatty():
         should_save = reorder_packs_keyboard(entries)
@@ -662,16 +693,24 @@ def reorder_addon_flow(server_dir: Path):
         ui_status("ok", "Reorder committed.")
 
 
-def uninstall_addon_flow(server_dir: Path, force_delete: bool = False):
+def uninstall_addon_flow(server_dir: Path, world_dir: Optional[Path] = None, force_delete: bool = False):
     from bdsAddonInstaller.ui.pickers import choose_existing_world, choose_addons_keyboard, choose_addons_text
     from bdsAddonInstaller.core.transaction import backup_root_for_path, _package_dir
     pkg_dir = _package_dir()
     candidates = get_installed_addons(server_dir)
     if not candidates:
-        ui_status("warn", "No installed addons found.")
+        print()
+        ui_panel("🗑️ Addon Uninstaller", [
+            ("Status", "Nothing to uninstall or delete."),
+            ("Explanation", f"We found zero packs installed across the server's global or world storage folders in [{server_dir.name}]."),
+            ("Advice", "Your server is currently completely clean of any user-installed mods or resource packs.")
+        ], kind="warn")
+        print()
+        ask("Press [Enter] to return to the main menu...", "", allow_exit=True)
         return
 
-    world_dir = choose_existing_world(server_dir)
+    if not world_dir:
+        world_dir = choose_existing_world(server_dir)
     if world_dir:
         candidates = sort_addons_for_uninstall(candidates, world_dir)
         ui_status("info", f"Sorted uninstall list by pack order in world: {world_dir.name}")
