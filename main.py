@@ -52,7 +52,8 @@ from bdsAddonInstaller.core.world import (
     installed_pack_lookup, normalize_world_local_pack_folders, pack_folder_name,
     print_installed_addon_overview, reorder_entry_label, rollback_reorder_backups,
     save_combined_world_order, set_texturepack_required, sort_addons_for_uninstall,
-    unique_pack_dest, unique_world_pack_folder, world_ordered_addon_rows
+    unique_pack_dest, unique_world_pack_folder, world_ordered_addon_rows,
+    register_into_world, unregister_from_world
 )
 from bdsAddonInstaller.ui.pickers import (
     choose_archives, choose_server_dir, choose_world, format_server_version, get_key,
@@ -106,7 +107,7 @@ def print_server_info(server_dir: Path) -> None:
         ("Binary", server_binary_path(server_dir).name),
         ("Version", format_server_version(server_dir)),
         ("Active World", f"{c_bold(level_name)} ({plural(world_count, 'world')} available)"),
-        ("Installed Addons", f"{plural(len(installed), 'pack')} ({bp_count} BP, {rp_count} RP)"),
+        ("Packs on Disk", f"{plural(len(installed), 'pack')} ({bp_count} BP, {rp_count} RP)"),
     ]
     ui_panel("🎮 Server Dashboard Summary", rows, kind="ok")
 
@@ -422,9 +423,10 @@ def main():
         ui_step(2, "Choose action")
         print_installed_addon_overview(server_dir, default_world_dir(server_dir))
         print()
-        ui_option("1", "📥  Install Addon", "copy packs and enable them in a world")
-        ui_option("2", "📤  Uninstall Addon", "remove world refs and back up pack folders")
-        ui_option("3", "🔄  Reorder Load Order", "adjust BP/RP priority in world")
+        ui_option("1", "📥  Install & Enable", "import archive files and activate them in a world")
+        ui_option("2", "⚡  Enable / Disable", "quickly turn on/off installed server packs in world")
+        ui_option("3", "🗑️   Uninstall Addon", "remove world refs and delete / backup pack folders")
+        ui_option("4", "🔄  Reorder Load Order", "adjust BP/RP priority in game world")
         ui_option("0", "❌  Exit", "close application")
 
         action_choice = ask("Choose action", "1", allow_exit=False)
@@ -433,11 +435,19 @@ def main():
             return
 
         if action_choice == "2":
-            uninstall_addon_flow(server_dir, force_delete=args.force_delete)
+            toggle_addon_state_flow(server_dir)
             continue
 
         if action_choice == "3":
+            uninstall_addon_flow(server_dir, force_delete=args.force_delete)
+            continue
+
+        if action_choice == "4":
             reorder_addon_flow(server_dir)
+            continue
+
+        if action_choice != "1":
+            ui_status("warn", "Invalid option choice. Please choose from 0-4.")
             continue
 
         if not DRY_RUN:
@@ -541,6 +551,80 @@ def main():
     except Exception:
         rollback_install(installed, imported_worlds, config_changes)
         raise
+
+
+def toggle_addon_state_flow(server_dir: Path):
+    from bdsAddonInstaller.ui.pickers import choose_existing_world
+    from bdsAddonInstaller.core.world import get_installed_addons, read_world_config_uuids, addon_group_key_from_name, addon_display_name, addon_kind_label, format_group_versions
+    world_dir = choose_existing_world(server_dir)
+    if not world_dir:
+        return
+
+    installed = get_installed_addons(server_dir, world_dir=world_dir)
+    if not installed:
+        ui_status("warn", "No available packs found on disk at all to easily toggle.")
+        return
+
+    enabled_uuids = read_world_config_uuids(world_dir)
+    ui_panel("⚡ Fast Pack State Switches (Paired BP & RP)", [
+        ("Information", "Type numbers separated by comma (e.g. 1,3) to toggle state cleanly."),
+        ("Status Icon", "🟢 [ON] = Enabled in World | ⚫ [OFF] = Sitting on Storage disk"),
+        ("Paired Addon", "Toggling a paired number activates / deactivates BOTH Behavior + Resource pack simultaneously!")
+    ], kind="info")
+
+    groups_map = {}
+    for pack in installed:
+        name = pack.get("name") or f"Unknown pack {pack.get('pack_id', '')[:8]}"
+        key = addon_group_key_from_name(name, pack.get("pack_id", ""))
+        grp = groups_map.setdefault(key, {"names": [], "items": {}})
+        grp["names"].append(addon_display_name(name))
+        grp["items"][pack["kind"]] = pack
+
+    grouped_options = []
+    print()
+    for idx, grp in enumerate(sorted(groups_map.values(), key=lambda x: min(x["names"], key=lambda v: (len(v), v.lower())).lower()), 1):
+        grp_name = min(grp["names"], key=lambda v: (len(v), v.lower()))
+        items = grp["items"]
+        is_active = any((pack.get("pack_id"), kind) in enabled_uuids for kind, pack in items.items())
+        status_tag = c_accent("     🟢 ENABLED ") if is_active else c_gray("  ⚫ DISABLED")
+        kind_text = addon_kind_label(items)
+        ver_text = format_group_versions(grp)
+        print(f"  [ {idx:2d} ] {status_tag} ── {kind_text} {grp_name}{ver_text}")
+        grouped_options.append((list(items.values()), is_active))
+
+    print()
+    selection_str = ask("Enter item numbers to invert toggle status (empty = cancel)", "")
+    if not selection_str:
+        return
+
+    selected_indices = set()
+    for part in selection_str.replace(" ", ",").split(","):
+        part = part.strip()
+        if part.isdigit() and 1 <= int(part) <= len(grouped_options):
+            selected_indices.add(int(part) - 1)
+
+    if not selected_indices:
+        ui_status("warn", "Invalid selection or aborted.")
+        return
+
+    to_turn_on = []
+    to_turn_off = set()
+    for idx in selected_indices:
+        packs, was_active = grouped_options[idx]
+        if was_active:
+            for p in packs:
+                to_turn_off.add((p.get("pack_id"), p.get("kind")))
+        else:
+            to_turn_on.extend(packs)
+
+    if to_turn_off:
+        unregister_from_world(world_dir, to_turn_off, DRY_RUN)
+        ui_status("ok", f"Deactivated references for {len(to_turn_off)} pack item(s). Disabled in current world!")
+    if to_turn_on:
+        register_into_world(world_dir, to_turn_on, DRY_RUN)
+        ui_status("ok", f"Activated +{len(to_turn_on)} pack item(s) directly into game world!")
+    if not to_turn_off and not to_turn_on:
+        ui_status("muted", "No functional updates applied.")
 
 
 def reorder_addon_flow(server_dir: Path):
