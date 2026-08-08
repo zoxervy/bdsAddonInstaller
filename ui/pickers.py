@@ -27,6 +27,8 @@ from ..core.world import (
 
 def get_key() -> str:
     """Read one key for the interactive picker."""
+    if not sys.stdin.isatty():
+        raise RuntimeError("Interactive keyboard input requires a TTY.")
     if sys.platform == "win32":
         import msvcrt
         key = msvcrt.getch()
@@ -48,6 +50,7 @@ def get_key() -> str:
         except UnicodeDecodeError:
             return ""
 
+    import select
     import termios
     import tty
     fd = sys.stdin.fileno()
@@ -58,10 +61,14 @@ def get_key() -> str:
         if ch == "\x03":
             raise KeyboardInterrupt
         if ch == "\x1b":
-            seq = sys.stdin.read(2)
-            if seq == "[A":
+            seq = ""
+            while len(seq) < 16 and select.select([sys.stdin], [], [], 0.02)[0]:
+                seq += sys.stdin.read(1)
+                if seq[-1:].isalpha() or seq[-1:] == "~":
+                    break
+            if seq and seq[0] in "[O" and seq[-1] == "A":
                 return "up"
-            if seq == "[B":
+            if seq and seq[0] in "[O" and seq[-1] == "B":
                 return "down"
             return ""
         if ch in ("\r", "\n"):
@@ -249,7 +256,11 @@ def choose_server_dir(default_search_root: Path) -> Path:
                         count_str = ""
                     ui_option(str(idx), f"{folder.name}  {count_str}")
                 raw = ask("Select server folder", "1")
-                index = int(raw)
+                try:
+                    index = int(raw)
+                except ValueError:
+                    ui_status("warn", "Invalid choice.")
+                    continue
                 if 1 <= index <= len(folders):
                     return validate_server_dir(folders[index - 1])
                 ui_status("warn", "Invalid choice.")
@@ -663,25 +674,31 @@ def choose_addons_text(candidates):
     return [candidates[i - 1] for i in sorted(selected)]
 
 
+def _toggle_picker_rows(entries, selected, cursor=None):
+    for index, entry in enumerate(entries):
+        hint = entry.get("state_hint", "")
+        label = f"{entry['label']} {hint}".rstrip()
+        ui_checkbox_row(index + 1, label, index in selected, index == cursor)
+
+
 def render_toggle_state_picker(entries, selected, cursor):
     clear_screen()
-    ui_menu("Enable / Disable Packs in World", [
-        ("Total", plural(len(entries), "pack on server disk")),
-        ("Enabled", plural(len(selected), "pack currently ACTIVE in world")),
-        ("Tip", "[✔] ON = Loaded in game | [ ] OFF = Stably preserved on disk"),
+    ui_menu("Fast Pack State Switches", [
+        ("Total", plural(len(entries), "addon group")),
+        ("Pending ON", plural(len(selected), "group")),
+        ("Tip", "[✓] ON / [ ] OFF is the state applied only after Enter."),
     ])
     print()
-    for i, item in enumerate(entries):
-        label = f"[{item['kind'].upper().center(2)}] {item['name']} v{item.get('version', 'unknown')} {'[ EMBEDDED IN WORLD ]' if item.get('source') == 'local' else '[ ON DISK (GLOBAL) ]'}"
-        ui_checkbox_row(i + 1, label, i in selected, i == cursor)
+    _toggle_picker_rows(entries, selected, cursor)
     print()
-    ui_help("↑/↓ move", "Space toggle ON/OFF", "Enter save configuration")
-    ui_help("a all ON", "c clear (all OFF)", "q cancel / exit without changes")
+    ui_help("↑/↓ move", "Space change pending ON/OFF", "Enter apply changes")
+    ui_help("a toggle all ON/OFF", "q cancel without changes")
 
 
 def toggle_packs_keyboard(entries):
     cursor = 0
-    selected = {i for i, item in enumerate(entries) if item.get("currently_enabled")}
+    selected = {index for index, entry in enumerate(entries) if entry.get("currently_enabled")}
+    touched = set()
     while True:
         render_toggle_state_picker(entries, selected, cursor)
         key = get_key()
@@ -690,54 +707,58 @@ def toggle_packs_keyboard(entries):
         elif key == "down":
             cursor = (cursor + 1) % len(entries)
         elif key == "space":
+            touched.add(cursor)
             if cursor in selected:
                 selected.remove(cursor)
             else:
                 selected.add(cursor)
         elif key == "enter":
             print()
-            return sorted(list(selected)), True
+            return sorted(selected), sorted(touched), True
         elif key == "a":
-            selected = set(range(len(entries)))
-        elif key == "c":
-            selected.clear()
+            selected = set() if len(selected) == len(entries) else set(range(len(entries)))
+            touched = set(range(len(entries)))
         elif key == "q":
             print()
-            return sorted(list(selected)), False
+            return sorted(selected), sorted(touched), False
 
 
 def toggle_packs_text(entries):
-    selected = {i for i, item in enumerate(entries) if item.get("currently_enabled")}
+    selected = {index for index, entry in enumerate(entries) if entry.get("currently_enabled")}
+    touched = set()
     while True:
-        ui_menu("Enable / Disable Packs in World", [
-            ("Total", plural(len(entries), "pack on server disk")),
-            ("Enabled", plural(len(selected), "pack currently ACTIVE in world")),
-            ("Tip", "[✔] ON = Loaded in game | [ ] OFF = Stably preserved on disk"),
+        ui_menu("Fast Pack State Switches", [
+            ("Total", plural(len(entries), "addon group")),
+            ("Pending ON", plural(len(selected), "group")),
+            ("Tip", "[✓] ON / [ ] OFF is the state applied only after Enter."),
         ])
-        for i, item in enumerate(entries):
-            label = f"[{item['kind'].upper().center(2)}] {item['name']} v{item.get('version', 'unknown')} {'[ EMBEDDED IN WORLD ]' if item.get('source') == 'local' else '[ ON DISK (GLOBAL) ]'}"
-            ui_checkbox_row(i + 1, label, i in selected)
+        _toggle_picker_rows(entries, selected)
         print()
-        ui_kv("Input", "Toggle numbers (e.g. 1 or 2,4), a (all ON), c (all OFF), or Enter (Save)")
-        choice = ask("Toggle packs", "")
+        ui_kv("Input", "Toggle numbers (e.g. 1 or 2,4), a (toggle all ON/OFF), or Enter (Apply)")
+        choice = ask("Set pending addon states", "")
         if choice == "":
-            return sorted(list(selected)), True
+            return sorted(selected), sorted(touched), True
         if choice.lower() == "q":
-            return sorted(list(selected)), False
+            return sorted(selected), sorted(touched), False
         if choice.lower() == "a":
-            selected = set(range(len(entries)))
+            selected = set() if len(selected) == len(entries) else set(range(len(entries)))
+            touched = set(range(len(entries)))
             continue
-        if choice.lower() == "c":
-            selected.clear()
-            continue
-        for part in [p.strip() for p in choice.split(",") if p.strip()]:
-            if part.isdigit():
-                idx = int(part) - 1
-                if 0 <= idx < len(entries):
-                    if idx in selected:
-                        selected.remove(idx)
-                    else:
-                        selected.add(idx)
+
+        toggled = False
+        for part in [value.strip() for value in choice.replace(" ", ",").split(",") if value.strip()]:
+            if not part.isdigit():
+                continue
+            index = int(part) - 1
+            if 0 <= index < len(entries):
+                touched.add(index)
+                toggled = True
+                if index in selected:
+                    selected.remove(index)
+                else:
+                    selected.add(index)
+        if not toggled:
+            ui_status("warn", f"Choose numbers between 1 and {len(entries)}, 'a', or Enter.")
 
 
 def choose_toggle_enabled_state(entries):
@@ -834,13 +855,13 @@ def choose_world(server_dir, imported_worlds, dry_run=False):
     prop_name = read_server_level_name(server_dir)
     default_name = prop_name or "Bedrock level"
 
-    ui_status("warn", "No world folder exists in this server yet.")
-    ui_kv("Default", default_name)
+    ui_status("warn", "This server folder has no world yet.")
+    ui_kv("Suggestion", f"Create a new world folder named \"{default_name}\".")
 
-    if yes_no(f"Create world named \"{default_name}\"?", True):
-        world_name = safe_world_name(default_name)
-    else:
-        world_name = safe_world_name(ask("Enter world name", default_name))
+    if not yes_no("Create this world now?", True):
+        ui_status("info", "No world created. Exiting.")
+        raise UserExit
+    world_name = safe_world_name(default_name)
 
     world_dir = safe_child_path(worlds_dir, world_name, world_name)
     if not dry_run:

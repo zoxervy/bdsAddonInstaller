@@ -171,28 +171,8 @@ def c_divider(t: str = "", style: str = "single") -> str:
 
 
 def ui_panel(title: str, rows=None, subtitle: str = "", kind: str = "info", style: str = "rounded") -> None:
-    """Display a bordered panel with title, optional subtitle, and content rows.
-
-    Args:
-        title: Panel title
-        rows: List of strings or (label, value) tuples
-        subtitle: Optional subtitle below title
-        kind: Color theme - 'info', 'ok', 'warn', 'err', 'danger', 'accent'
-        style: Border style - 'rounded', 'double', 'heavy', 'simple'
-    """
+    """Display concise title, optional subtitle, and detail rows."""
     rows = rows or []
-    width = terminal_width()
-
-    # Border styles
-    borders = {
-        "rounded": ("╭", "─", "╮", "│", "├", "┤", "╰", "╯"),
-        "double":  ("╔", "═", "╗", "║", "╠", "╣", "╚", "╝"),
-        "heavy":   ("┏", "━", "┓", "┃", "┣", "┫", "┗", "┛"),
-        "simple":  ("┌", "─", "┐", "│", "├", "┤", "└", "┘"),
-    }
-    tl, h, tr, v, ml, mr, bl, br = borders.get(style, borders["rounded"])
-
-    # Color schemes
     colors = {
         "ok": c_green,
         "success": c_green,
@@ -204,34 +184,19 @@ def ui_panel(title: str, rows=None, subtitle: str = "", kind: str = "info", styl
         "accent": c_magenta,
         "info": c_cyan,
     }
-    border_color = colors.get(kind, c_cyan)
+    title_color = colors.get(kind, c_cyan)
+    width = max(12, terminal_width() - 2)
 
-    # Top border
-    print(border_color(tl + h * (width - 2) + tr))
-
-    # Title
-    print(border_color(v) + pad_ansi(f" {c_bold(title)}", width - 2) + border_color(v))
-
-    # Subtitle
+    print(title_color(c_bold(clip_text(title, width))))
     if subtitle:
-        print(border_color(v) + pad_ansi(f" {c_gray(clip_text(subtitle, width - 4))}", width - 2) + border_color(v))
-
-    # Separator before content
-    if rows:
-        print(border_color(ml + h * (width - 2) + mr))
-
-    # Content rows
+        print(f"  {c_gray(clip_text(subtitle, width - 2))}")
     for row in rows:
         if isinstance(row, tuple):
             label, value = row
-            content = f"  {c_gray(str(label) + ':')} {value}"
+            content = f"{c_gray(str(label) + ':')} {value}"
         else:
-            content = f"  {row}"
-        content = clip_text(content, width - 4)
-        print(border_color(v) + pad_ansi(content, width - 2) + border_color(v))
-
-    # Bottom border
-    print(border_color(bl + h * (width - 2) + br))
+            content = str(row)
+        print(f"  {clip_text(content, width - 2)}")
 
 
 def ui_box(content: str, title: str = "", kind: str = "info", style: str = "rounded", padding: int = 1) -> None:
