@@ -285,7 +285,7 @@ def ui_checkbox_row(index: int, text: str, selected: bool = False, cursor: bool 
     order_prefix = f"{order:<2}" if order is not None else "  "
     pointer = c_cyan("›") if cursor else " "
     check = c_green("[✓]") if selected else c_gray("[ ]")
-    number = ui_badge(str(index), "muted")
+    number = str(index)
     row_text = c_bold(text) if cursor else text
     suffix = ""
     if hint:
@@ -683,10 +683,10 @@ def _toggle_picker_rows(entries, selected, cursor=None):
 
 def render_toggle_state_picker(entries, selected, cursor):
     clear_screen()
-    ui_menu("Fast Pack State Switches", [
-        ("Total", plural(len(entries), "addon group")),
-        ("Pending ON", plural(len(selected), "group")),
-        ("Tip", "[✓] ON / [ ] OFF is the state applied only after Enter."),
+    ui_menu("Pack State", [
+        ("Addons", plural(len(entries), "group")),
+        ("Enabled", plural(len(selected), "group")),
+        ("Apply", "Press Enter"),
     ])
     print()
     _toggle_picker_rows(entries, selected, cursor)

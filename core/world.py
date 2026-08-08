@@ -610,16 +610,15 @@ def print_installed_addon_overview(server_dir: Path, world_dir: Optional[Path] =
         if world_dir:
             is_active_props = (world_dir.name == level_name or (world_dir.name.casefold() == level_name.casefold()))
             status_text = "currently used on server.properties" if is_active_props else "not currently used on server.properties"
-            ui_panel("🌍 Active Packs Enabled in World", [
-                ("Selected world", c_bold(world_dir.name)),
-                ("Status", c_gray(status_text)),
-                f"{ui_badge('WARN', 'warn')} No addons are currently installed on this server to manage.",
-                ("Next Step", "Choose option [1] (Install & Enable) to add new addon pack archives first."),
+            ui_panel("Active Packs", [
+                ("World", c_bold(world_dir.name)),
+                ("Status", "No addons installed"),
+                ("Next", "Use Install and Enable to import an archive"),
             ], kind="warn")
         else:
-            ui_panel("🌍 Active Packs Enabled in World", [
-                f"{ui_badge('WARN', 'warn')} No installed addons found in behavior_packs/resource_packs.",
-                ("Next Step", "Choose option [1] (Install & Enable) to add new addon pack archives first."),
+            ui_panel("Active Packs", [
+                ("Status", "No addons installed"),
+                ("Next", "Use Install and Enable to import an archive"),
             ], kind="warn")
         return
 
@@ -645,19 +644,18 @@ def print_installed_addon_overview(server_dir: Path, world_dir: Optional[Path] =
         status_text = "currently used on server.properties" if is_active_props else "not currently used on server.properties"
 
         if rows:
-            ui_panel("🌍 Active Packs Enabled in World", [
-                ("Selected world", c_bold(world_dir.name)),
+            ui_panel("Active Packs", [
+                ("World", c_bold(world_dir.name)),
                 ("Status", c_gray(status_text)),
             ], kind="ok")
             for index, row in enumerate(rows, 1):
                 kind_text = addon_kind_label(row["items"])
                 print(f"  {ui_badge(str(index), 'muted')} {kind_text} {row['name']}{format_group_versions(row)}{source_suffix_for_items(row['items'])}")
         else:
-            ui_panel("🌍 Active Packs Enabled in World", [
-                ("Selected world", c_bold(world_dir.name)),
-                ("Status", c_gray(status_text)),
-                f"{ui_badge('WARN', 'warn')} No enabled pack entries found in this world.",
-                ("Next", "Choose Install addon to enable packs."),
+            ui_panel("Active Packs", [
+                ("World", c_bold(world_dir.name)),
+                ("Status", "No enabled addons"),
+                ("Next", "Use Install and Enable to activate an addon"),
             ], kind="warn")
 
     # Show available packs on disk that are NOT currently enabled in this world
@@ -672,9 +670,9 @@ def print_installed_addon_overview(server_dir: Path, world_dir: Optional[Path] =
 
     if inactive_groups:
         print()
-        ui_panel("📦 Available Addons on Disk (Not Enabled in World)", [
-            ("Status", c_gray("Found in behavior_packs/ / resource_packs/ but ignored by Minecraft.")),
-            ("Action", "Select " + c_gray("[ 1 ] Install Addon") + " to enable them without duplicates."),
+        ui_panel("Available Packs", [
+            ("Status", "Found on disk but not enabled"),
+            ("Next", "Use Install and Enable to activate a pack"),
         ])
         for index, group in enumerate(sorted(inactive_groups.values(), key=lambda x: x["name"].lower()), 1):
             kind_text = addon_kind_label(group["items"])

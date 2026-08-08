@@ -662,11 +662,10 @@ def plural(count: int, singular: str, plural_word=None) -> str:
 
 
 def ui_banner(log_file, dry_run=False, force_delete=False) -> None:
-    """Print the app banner and current runtime mode."""
+    """Print a compact application overview."""
     rows = [
-        ("Author", "@zoxervy · Bedrock Addon Manager"),
-        ("Safety", "Automatic backups before write · Safe ZIP/Tar extraction"),
-        ("Log File", log_file.resolve() if log_file else "Disabled (dry-run mode)"),
+        ("Safety", "Backups before changes; safe archive extraction"),
+        ("Log", log_file.resolve() if log_file else "Disabled in dry-run mode"),
     ]
     modes = []
     if dry_run:
@@ -677,11 +676,10 @@ def ui_banner(log_file, dry_run=False, force_delete=False) -> None:
         rows.append(("Mode", " ".join(modes)))
     print()
     ui_panel(
-        "🎮 Bedrock Addon Installer",
+        "Bedrock Addon Installer",
         rows,
-        "Manage, install, reorder, and uninstall Minecraft Bedrock addons safely",
+        "Install and manage Minecraft Bedrock addons",
         "warn" if force_delete else "info",
-        "double" if force_delete else "rounded",
     )
 def ui_phase(label: str, detail: str = "") -> None:
     """Print an archive processing phase."""

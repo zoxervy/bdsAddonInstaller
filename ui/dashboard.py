@@ -38,14 +38,13 @@ def print_install_dashboard(archive_results, dep_missing, dry_run=False):
     if dry_run:
         overview_rows.append(("Mode", ui_badge("DRY-RUN", "warn")))
 
-    # Dependency status
     if dep_missing:
         dep_count = len(set(p["pack_id"] for p, _, _ in dep_missing))
-        overview_rows.append(("Dependencies", f"{c_red('⚠')} {dep_count} {plural(dep_count, 'issue')}"))
+        overview_rows.append(("Dependencies", f"{dep_count} {plural(dep_count, 'issue')}"))
     else:
-        overview_rows.append(("Dependencies", f"{c_green('✓')} All satisfied"))
+        overview_rows.append(("Dependencies", "All satisfied"))
 
-    ui_panel("📊 Installation Summary", overview_rows, kind="ok")
+    ui_panel("Installation Summary", overview_rows, kind="ok")
 
     # Per-archive breakdown
     for archive_name, packs, worlds in archive_results:
@@ -63,32 +62,31 @@ def print_install_dashboard(archive_results, dep_missing, dry_run=False):
             if bp_packs:
                 for p in bp_packs:
                     version = ".".join(map(str, p["version"]))
-                    print(f"    {c_green('✓')} [BP] {p['name']} {c_gray(f'v{version}')}")
+                    print(f"  [ BP ] {p['name']} {c_gray(f'v{version}')}")
 
             if rp_packs:
                 for p in rp_packs:
                     version = ".".join(map(str, p["version"]))
-                    print(f"    {c_green('✓')} [RP] {p['name']} {c_gray(f'v{version}')}")
+                    print(f"  [ RP ] {p['name']} {c_gray(f'v{version}')}")
 
         # Show worlds
         if worlds:
             for w in worlds:
                 action = w.get("action", "imported")
-                action_icon = "🔄" if action == "replaced" else "➕"
                 world_name = w.get("source", "Unknown")
-                print(f"    {action_icon} World: {c_cyan(world_name)}")
+                print(f"  World: {c_cyan(world_name)} ({action})")
 
     # Dependency issues detail
     if dep_missing:
         print()
-        ui_status("err", f"⚠ {plural(len(dep_missing), 'dependency issue')} detected")
+        ui_status("err", f"{plural(len(dep_missing), 'dependency issue')} detected")
         for pack, dep, status in dep_missing:
             dep_uuid = dep['uuid']
             dep_ver = dep.get('version', 'any')
             if status == "version_mismatch":
-                print(f"    {c_red('✗')} {pack['name']} requires {c_yellow(dep_uuid)} v{dep_ver} (version mismatch)")
+                print(f"  {pack['name']} requires {c_yellow(dep_uuid)} v{dep_ver} (version mismatch)")
             else:
-                print(f"    {c_red('✗')} {pack['name']} requires {c_yellow(dep_uuid)} v{dep_ver} (missing)")
+                print(f"  {pack['name']} requires {c_yellow(dep_uuid)} v{dep_ver} (missing)")
 
 
 def print_uninstall_dashboard(removed_packs, world_name, dry_run=False):
@@ -112,12 +110,12 @@ def print_uninstall_dashboard(removed_packs, world_name, dry_run=False):
     if dry_run:
         overview_rows.append(("Mode", ui_badge("DRY-RUN", "warn")))
 
-    ui_panel("📊 Uninstall Summary", overview_rows, kind="ok")
+    ui_panel("Uninstall Summary", overview_rows, kind="ok")
 
     print()
     for pack in removed_packs:
         kind_label = "BP" if pack.get("kind") == "bp" else "RP"
-        print(f"  {c_red('✗')} [{kind_label}] {pack.get('name', 'Unknown')}")
+        print(f"  [ {kind_label} ] {pack.get('name', 'Unknown')}")
 
 
 def print_reorder_dashboard(packs, kind_label, world_name):
@@ -134,7 +132,7 @@ def print_reorder_dashboard(packs, kind_label, world_name):
         ("World", c_yellow(world_name)),
     ]
 
-    ui_panel("📊 Load Order Updated", overview_rows, kind="ok")
+    ui_panel("Load Order Updated", overview_rows, kind="ok")
 
     print()
     for idx, pack in enumerate(packs, 1):

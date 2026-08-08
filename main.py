@@ -110,7 +110,7 @@ def print_server_info(server_dir: Path) -> None:
         ("Version", format_server_version(server_dir)),
         ("Active World", f"{c_bold(level_name)} ({plural(world_count, 'world')} available)"),
     ]
-    ui_panel("🎮 Server Dashboard Summary", rows, kind="ok")
+    ui_panel("Server Summary", rows, kind="ok")
 
 
 def process_archive(
@@ -308,16 +308,16 @@ def print_summary(archive_results, dep_missing) -> None:
         ui_pack_presence("Behavior Pack", has_bp)
         if has_bp:
             for p in bp_packs:
-                ui_kv("  Location", p["path"])
-                ui_kv("  Version", ".".join(map(str, p["version"])))
+                ui_kv("Location", p["path"])
+                ui_kv("Version", ".".join(map(str, p["version"])))
 
         rp_packs = [x for x in packs if x["kind"] == "rp"]
         has_rp = len(rp_packs) > 0
         ui_pack_presence("Resource Pack", has_rp)
         if has_rp:
             for p in rp_packs:
-                ui_kv("  Location", p["path"])
-                ui_kv("  Version", ".".join(map(str, p["version"])))
+                ui_kv("Location", p["path"])
+                ui_kv("Version", ".".join(map(str, p["version"])))
 
         for w in worlds:
             path = imported_world_path(w)
@@ -432,12 +432,12 @@ def main():
         ui_step(2, "Choose action")
         print_installed_addon_overview(server_dir, selected_world_dir)
         print()
-        ui_option("1", "📥  Install & Enable", f"import archive files and activate them directly in {selected_world_dir.name}")
-        ui_option("2", "⚡  Enable / Disable", f"quickly turn on/off installed server packs in {selected_world_dir.name}")
-        ui_option("3", "🗑️   Uninstall Addon", f"remove pack references from {selected_world_dir.name} and delete / backup pack folders")
-        ui_option("4", "🔄  Reorder Load Order", f"adjust BP/RP priority cleanly inside {selected_world_dir.name}")
-        ui_option("5", "🌐  Switch World", "switch target management to a different game world folder")
-        ui_option("0", "❌  Exit", "close application")
+        ui_option("1", "Install and Enable", f"Import archives into {selected_world_dir.name}")
+        ui_option("2", "Enable or Disable", f"Change pack state in {selected_world_dir.name}")
+        ui_option("3", "Uninstall Addon", "Remove addon files and references")
+        ui_option("4", "Reorder Load Order", "Change BP/RP priority")
+        ui_option("5", "Switch World", "Choose another world")
+        ui_option("0", "Exit")
 
         action_choice = ask("Choose action", "1", allow_exit=False)
         if is_exit_choice(action_choice):
@@ -582,20 +582,18 @@ def toggle_addon_state_flow(server_dir: Path, world_dir: Optional[Path] = None):
     installed = list(toggle_records.values())
     if not installed:
         print()
-        ui_panel("⚡ Fast Pack State Switches (Paired BP & RP)", [
-            ("Status", "No installed addons exist on this server to enable or disable."),
-            ("What happened?", f"We searched in {server_dir.name} and inside {world_dir.name}, but zero Resource/Behavior packs were found on disk."),
-            ("How to Fix", "Return to the main menu and pick option [1] (Install & Enable) to import some .mcpack or .mcaddon archives first!")
-        ], kind="warn")
+        ui_panel("Pack State", [
+            ("Status", "No addons found"),
+            ("Next", "Use Install and Enable to import an archive")
+        ], subtitle=f"World: {world_dir.name}", kind="warn")
         print()
         ask("Press [Enter] to return to the main menu...", "", allow_exit=True)
         return
 
     enabled_uuids = read_world_config_uuids(world_dir)
-    ui_panel("⚡ Fast Pack State Switches (Paired BP & RP)", [
-        ("World", f"Managing target world: [{world_dir.name}]"),
-        ("Controls", "Use ↑/↓ to move, Space to set the pending ON/OFF state, then Enter to apply."),
-        ("Paired Addon", "One row controls both Behavior + Resource packs together when both are available.")
+    ui_panel("Pack State", [
+        ("World", world_dir.name),
+        ("Controls", "Space changes state; Enter applies changes"),
     ], kind="info")
 
     groups = group_uninstall_candidates(installed)
@@ -661,11 +659,10 @@ def reorder_addon_flow(server_dir: Path, world_dir: Optional[Path] = None):
     entries = combined_world_reorder_entries(server_dir, world_dir)
     if not entries:
         print()
-        ui_panel("🔄 Reorder Load Order Priority", [
-            ("Status", f"Zero enabled addon entries exist in world [{world_dir.name}]."),
-            ("Explanation", "You can only reorder priority for addons that have already been attached and activated in this game world!"),
-            ("How to Fix", "Select option [1] (Install & Enable) to add mods or option [2] (Enable / Disable) to turn on existing server packs in this world first.")
-        ], kind="warn")
+        ui_panel("Load Order", [
+            ("Status", "No enabled addons"),
+            ("Next", "Install or enable an addon first")
+        ], subtitle=f"World: {world_dir.name}", kind="warn")
         print()
         ask("Press [Enter] to return to the main menu...", "", allow_exit=True)
         return
@@ -704,10 +701,9 @@ def uninstall_addon_flow(server_dir: Path, world_dir: Optional[Path] = None, for
     candidates = get_installed_addons(server_dir)
     if not candidates:
         print()
-        ui_panel("🗑️ Addon Uninstaller", [
-            ("Status", "Nothing to uninstall or delete."),
-            ("Explanation", f"We found zero packs installed across the server's global or world storage folders in [{server_dir.name}]."),
-            ("Advice", "Your server is currently completely clean of any user-installed mods or resource packs.")
+        ui_panel("Uninstall Addon", [
+            ("Status", "No addons installed"),
+            ("Next", "Install an addon first"),
         ], kind="warn")
         print()
         ask("Press [Enter] to return to the main menu...", "", allow_exit=True)
@@ -836,8 +832,8 @@ def uninstall_addon_flow(server_dir: Path, world_dir: Optional[Path] = None, for
                     log.error("Cannot restore folder %s: %s", pack_path, rollback_error)
         raise
 
-    ui_panel("Uninstall complete", [
-        (f"Total {action_label.lower()}", f"{plural(total_addons, 'addon')} ({plural(total, 'folder')})"),
+    ui_panel("Uninstall Summary", [
+        ("Removed", f"{plural(total_addons, 'addon')} ({plural(total, 'folder')})"),
     ], kind="ok")
     for group in selected_groups:
         ui_status("ok", addon_group_label(group))
