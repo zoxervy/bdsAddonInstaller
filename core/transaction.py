@@ -5,6 +5,7 @@ import logging
 import os
 import shutil
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -132,21 +133,38 @@ def uninstall_backup_path(server_dir: Path, pack_path: Path, kind: str) -> Path:
 
 
 
-def write_text(path: Path, text: str, dry_run: bool = False) -> Optional[Path]:
-    """Write text after making any rollback backup visible to the caller."""
+def write_text(path: Path, text: str, dry_run: bool = False, on_prepared=None) -> Optional[Path]:
+    """Atomically write text after registering the completed rollback backup."""
     if dry_run:
         return None
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     backup = backup_existing(path) if path.exists() else None
-    log.info("Write text: %s (backup: %s)", path, backup)
-    path.write_text(text, encoding="utf-8")
-    return backup
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="", dir=path.parent,
+            prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        ) as temp:
+            temp.write(text)
+            temp.flush()
+            os.fsync(temp.fileno())
+            temp_path = Path(temp.name)
+        if on_prepared:
+            on_prepared(backup)
+        log.info("Atomic write: %s (backup: %s)", path, backup)
+        os.replace(temp_path, path)
+        return backup
+    finally:
+        if temp_path and temp_path.exists():
+            temp_path.unlink()
 
 
 def rollback_path(path: Path, backup: Optional[Path]) -> None:
     """Remove a newly written path and restore its previous backup if one exists."""
     path = Path(path)
+    if backup is not None and not Path(backup).exists():
+        raise RuntimeError(f"Rollback backup is missing: {backup}")
     if path.exists():
         log.info("Rollback: remove %s", path)
         if path.is_dir():
@@ -174,39 +192,44 @@ def rollback_install(installed_packs: list, imported_worlds: list, config_change
         try:
             rollback_path(path, backup)
             ui_status("ok", f"Restored config: {path.name}")
-        except Exception as e:
+        except BaseException as e:
             ui_status("err", f"Rollback failed for {path}: {e}")
             log.warning("Rollback failed for %s: %s", path, e)
 
     # 2. Roll back imported worlds in reverse order
     for record in reversed(imported_worlds):
+        if not record.get("prepared"):
+            continue
         try:
-            dest = record.get("path")
-            backup = record.get("backup")
-            if dest:
-                rollback_path(dest, backup)
-                ui_status("ok", f"Removed world: {dest.name}")
-        except Exception as e:
+            dest = Path(record["path"])
+            backup = Path(record["backup"]) if record.get("backup") else None
+            rollback_path(dest, backup)
+            ui_status("ok", f"Restored world: {dest.name}")
+        except BaseException as e:
             ui_status("err", f"Rollback failed for world {record}: {e}")
             log.warning("Rollback failed for world %s: %s", record, e)
 
     # 3. Roll back installed packs in reverse order
     for pack in reversed(installed_packs):
-        if not pack.get("path"):
-            continue
-        path = Path(pack["path"])
-        backup = Path(pack["backup"]) if pack.get("backup") else None
-        try:
-            rollback_path(path, backup)
-            ui_status("ok", f"Removed pack: {path.name}")
-            replaced_path = Path(pack["replaced_path"]) if pack.get("replaced_path") else None
+        path = Path(pack["path"]) if pack.get("path") else None
+        if path and pack.get("prepared"):
+            backup = Path(pack["backup"]) if pack.get("backup") else None
+            try:
+                rollback_path(path, backup)
+                ui_status("ok", f"Restored pack: {path.name}")
+            except BaseException as e:
+                ui_status("err", f"Rollback failed for pack {path}: {e}")
+                log.warning("Rollback failed for pack %s: %s", path, e)
+
+        replaced_path = Path(pack["replaced_path"]) if pack.get("replaced_path") else None
+        if replaced_path and pack.get("replaced_prepared"):
             replaced_backup = Path(pack["replaced_backup"]) if pack.get("replaced_backup") else None
-            if replaced_path and replaced_backup:
+            try:
                 rollback_path(replaced_path, replaced_backup)
                 ui_status("ok", f"Restored replaced pack: {replaced_path.name}")
-        except Exception as e:
-            ui_status("err", f"Rollback failed for pack {path}: {e}")
-            log.warning("Rollback failed for pack %s: %s", path, e)
+            except BaseException as e:
+                ui_status("err", f"Rollback failed for replaced pack {replaced_path}: {e}")
+                log.warning("Rollback failed for replaced pack %s: %s", replaced_path, e)
 
 def check_disk_space(src, dest_parent, dry_run: bool = False):
     """Ensure the destination disk has enough free space to copy src."""
