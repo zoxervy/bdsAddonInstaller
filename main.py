@@ -54,7 +54,8 @@ from bdsAddonInstaller.core.world import (
     print_installed_addon_overview, reorder_entry_label, rollback_reorder_backups,
     save_combined_world_order, set_texturepack_required, sort_addons_for_uninstall,
     unique_pack_dest, unique_world_pack_folder, world_ordered_addon_rows,
-    register_into_world, unregister_from_world
+    apply_world_pack_state, rollback_world_pack_updates, world_pack_removal_updates,
+    write_world_pack_updates
 )
 from bdsAddonInstaller.ui.pickers import (
     choose_archives, choose_server_dir, choose_world, format_server_version, get_key,
@@ -156,7 +157,7 @@ def process_archive(
     try:
         tmp = extract_archive_to_temp(archive)
         extract_spinner.stop(f"Extracted archive {size_mb:.1f} MB")
-    except Exception as e:
+    except BaseException as e:
         extract_spinner.stop(f"Extract failed: {e}", symbol="✗", color_func=c_red)
         raise
 
@@ -168,7 +169,8 @@ def process_archive(
         manifest_items = []
         for manifest_path in manifests:
             try:
-                manifest_items.append((manifest_path, load_json(manifest_path)))
+                from bdsAddonInstaller.core.manifest import validate_manifest_structure
+                manifest_items.append((manifest_path, validate_manifest_structure(load_json(manifest_path), str(manifest_path))))
             except Exception as e:
                 ui_status("warn", f"Skip invalid manifest: {manifest_path} ({e})")
                 log.warning("Skip invalid manifest %s: %s", manifest_path, e)
@@ -230,8 +232,7 @@ def install_pack_dir(pack_dir, manifest, server_dir, source_name=None, transacti
         return []
 
     header = manifest.get("header", {})
-    pack_id = header.get("uuid")
-    validate_uuid(pack_id, context=str(pack_dir))
+    pack_id = validate_uuid(header.get("uuid"), context=str(pack_dir))
     version = version_array(header.get("version"))
     pack_name = title_for_pack(Path(pack_dir), manifest, source_name)
     log.info("Pack found: %s | kind=%s | uuid=%s | version=%s", pack_name, kinds, pack_id, version)
@@ -252,8 +253,10 @@ def install_pack_dir(pack_dir, manifest, server_dir, source_name=None, transacti
             "version": version,
             "path": str(dest),
             "backup": None,
+            "prepared": False,
             "replaced_path": None,
             "replaced_backup": None,
+            "replaced_prepared": False,
             "name": pack_name,
             "kind": kind,
             "dependencies": manifest_dependencies(manifest),
@@ -269,12 +272,14 @@ def install_pack_dir(pack_dir, manifest, server_dir, source_name=None, transacti
             replaced_backup = backup_existing(existing_dest)
             record["replaced_path"] = str(existing_dest)
             record["replaced_backup"] = str(replaced_backup) if replaced_backup else None
+            record["replaced_prepared"] = True
             log.info("Remove old pack folder after rename: %s", existing_dest)
             if not DRY_RUN:
                 shutil.rmtree(existing_dest)
 
         def track_destination_backup(backup):
             record["backup"] = str(backup) if backup else None
+            record["prepared"] = True
 
         safe_copytree(pack_dir, dest, track_destination_backup)
     return installed
@@ -352,15 +357,8 @@ def enable_pack(world_dir: Path, pack: dict, track_config_change=None):
     path = world_dir / file_name
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    packs = []
-    if path.exists():
-        try:
-            from bdsAddonInstaller.core.world import read_pack_list
-            packs = read_pack_list(path)
-        except Exception:
-            packs = []
-    if not isinstance(packs, list):
-        packs = []
+    from bdsAddonInstaller.core.world import read_pack_list
+    packs = read_pack_list(path, strict=True)
 
     pack_entry = {
         "pack_id": pack["pack_id"],
@@ -375,9 +373,8 @@ def enable_pack(world_dir: Path, pack: dict, track_config_change=None):
 
     new_text = json.dumps(packs, indent=2) + "\n"
     if not DRY_RUN:
-        backup = write_text(path, new_text)
-        if track_config_change:
-            track_config_change(path, backup)
+        callback = (lambda backup: track_config_change(path, backup)) if track_config_change else None
+        write_text(path, new_text, on_prepared=callback)
 
 
 def parse_args():
@@ -569,14 +566,20 @@ def main():
 
 
 def toggle_addon_state_flow(server_dir: Path, world_dir: Optional[Path] = None):
-    from bdsAddonInstaller.ui.pickers import choose_existing_world
-    from bdsAddonInstaller.core.world import get_installed_addons, read_world_config_uuids, addon_group_key_from_name, addon_display_name, addon_kind_label, format_group_versions
+    from bdsAddonInstaller.ui.pickers import choose_existing_world, choose_toggle_enabled_state
+    from bdsAddonInstaller.core.world import addon_kind_label, format_group_versions, read_world_config_uuids
     if not world_dir:
         world_dir = choose_existing_world(server_dir)
     if not world_dir:
         return
 
     installed = get_installed_addons(server_dir, world_dir=world_dir)
+    toggle_records = {}
+    for pack in installed:
+        key = (pack.get("pack_id"), pack.get("kind"))
+        if key[0] and key[1] and key not in toggle_records:
+            toggle_records[key] = pack
+    installed = list(toggle_records.values())
     if not installed:
         print()
         ui_panel("⚡ Fast Pack State Switches (Paired BP & RP)", [
@@ -590,64 +593,63 @@ def toggle_addon_state_flow(server_dir: Path, world_dir: Optional[Path] = None):
 
     enabled_uuids = read_world_config_uuids(world_dir)
     ui_panel("⚡ Fast Pack State Switches (Paired BP & RP)", [
-        ("Information", f"Managing target world: [{world_dir.name}]. Type numbers separated by comma (e.g. 1,3) to toggle state cleanly."),
-        ("Status Icon", "🟢 [ON] = Enabled in World | ⚫ [OFF] = Sitting on Storage disk"),
-        ("Paired Addon", "Toggling a paired number activates / deactivates BOTH Behavior + Resource pack simultaneously!")
+        ("World", f"Managing target world: [{world_dir.name}]"),
+        ("Controls", "Use ↑/↓ to move, Space to set the pending ON/OFF state, then Enter to apply."),
+        ("Paired Addon", "One row controls both Behavior + Resource packs together when both are available.")
     ], kind="info")
 
-    groups_map = {}
-    for pack in installed:
-        name = pack.get("name") or f"Unknown pack {pack.get('pack_id', '')[:8]}"
-        key = addon_group_key_from_name(name, pack.get("pack_id", ""))
-        grp = groups_map.setdefault(key, {"names": [], "items": {}})
-        grp["names"].append(addon_display_name(name))
-        grp["items"][pack["kind"]] = pack
+    groups = group_uninstall_candidates(installed)
+    picker_entries = []
+    for group in groups:
+        packs = [
+            pack for pack in group["packs"]
+            if pack.get("pack_id") and pack.get("kind") in {"bp", "rp"}
+        ]
+        active_packs = [
+            pack for pack in packs
+            if (pack["pack_id"], pack["kind"]) in enabled_uuids
+        ]
+        active_kinds = {pack["kind"].upper() for pack in active_packs}
+        missing_kinds = {pack["kind"].upper() for pack in packs if pack not in active_packs}
+        is_partial = bool(active_packs) and len(active_packs) != len(packs)
+        state_hint = ""
+        if is_partial:
+            state_hint = f"{c_yellow('[ PARTIAL: ' + '/'.join(sorted(active_kinds)) + ' ON, ' + '/'.join(sorted(missing_kinds)) + ' OFF ]')}"
+        picker_entries.append({
+            "label": f"{addon_kind_label(group['items'])} {group['name']}{format_group_versions(group)}",
+            "packs": packs,
+            "active_packs": active_packs,
+            "currently_enabled": bool(active_packs),
+            "state_hint": state_hint,
+        })
 
-    grouped_options = []
-    print()
-    for idx, grp in enumerate(sorted(groups_map.values(), key=lambda x: min(x["names"], key=lambda v: (len(v), v.lower())).lower()), 1):
-        grp_name = min(grp["names"], key=lambda v: (len(v), v.lower()))
-        items = grp["items"]
-        is_active = any((pack.get("pack_id"), kind) in enabled_uuids for kind, pack in items.items())
-        status_tag = c_green("     🟢 ENABLED ") if is_active else c_gray("  ⚫ DISABLED")
-        kind_text = addon_kind_label(items)
-        ver_text = format_group_versions(grp)
-        print(f"  [ {idx:2d} ] {status_tag} ── {kind_text} {grp_name}{ver_text}")
-        grouped_options.append((list(items.values()), is_active))
-
-    print()
-    selection_str = ask("Enter item numbers to invert toggle status (empty = cancel)", "")
-    if not selection_str:
+    desired_on, touched, confirmed = choose_toggle_enabled_state(picker_entries)
+    if not confirmed:
+        ui_status("info", "State changes cancelled. No pack references were modified.")
         return
 
-    selected_indices = set()
-    for part in selection_str.replace(" ", ",").split(","):
-        part = part.strip()
-        if part.isdigit() and 1 <= int(part) <= len(grouped_options):
-            selected_indices.add(int(part) - 1)
-
-    if not selected_indices:
-        ui_status("warn", "Invalid selection or aborted.")
-        return
-
+    desired_on = set(desired_on)
     to_turn_on = []
     to_turn_off = set()
-    for idx in selected_indices:
-        packs, was_active = grouped_options[idx]
-        if was_active:
-            for p in packs:
-                to_turn_off.add((p.get("pack_id"), p.get("kind")))
-        else:
-            to_turn_on.extend(packs)
+    for index in touched:
+        entry = picker_entries[index]
+        was_on = entry["currently_enabled"]
+        should_be_on = index in desired_on
+        if should_be_on and not was_on:
+            to_turn_on.extend(entry["packs"])
+        elif not should_be_on and was_on:
+            to_turn_off.update((pack["pack_id"], pack["kind"]) for pack in entry["active_packs"])
+        elif should_be_on and entry["state_hint"]:
+            to_turn_on.extend(entry["packs"])
 
-    if to_turn_off:
-        unregister_from_world(world_dir, to_turn_off, DRY_RUN)
-        ui_status("ok", f"Deactivated references for {len(to_turn_off)} pack item(s). Disabled in current world!")
-    if to_turn_on:
-        register_into_world(world_dir, to_turn_on, DRY_RUN)
-        ui_status("ok", f"Activated +{len(to_turn_on)} pack item(s) directly into game world!")
-    if not to_turn_off and not to_turn_on:
-        ui_status("muted", "No functional updates applied.")
+    if to_turn_off or to_turn_on:
+        apply_world_pack_state(world_dir, to_turn_on, to_turn_off, DRY_RUN)
+        if to_turn_off:
+            ui_status("ok", f"Disabled {len(to_turn_off)} pack reference(s) in {world_dir.name}.")
+        if to_turn_on:
+            ui_status("ok", f"Enabled {len(to_turn_on)} pack reference(s) in {world_dir.name}.")
+    else:
+        ui_status("info", "No state changes requested.")
 
 
 def reorder_addon_flow(server_dir: Path, world_dir: Optional[Path] = None):
@@ -675,19 +677,21 @@ def reorder_addon_flow(server_dir: Path, world_dir: Optional[Path] = None):
         ui_status("warn", "Reorder cancelled - no changes made.")
         return
 
+    changes = []
     try:
-        backups = save_combined_world_order(world_dir, entries, DRY_RUN)
+        changes = save_combined_world_order(world_dir, entries, DRY_RUN)
         ui_status("ok", "Saved reordered Behavior Packs and Resource Packs.")
-        for path, backup in backups.items():
+        for path, backup in changes:
             ui_kv("Saved", path.name)
             if backup:
                 ui_kv("Backup", backup)
         committed = yes_no("Commit this reorder change?", True)
     except KeyboardInterrupt:
+        rollback_world_pack_updates(changes)
         ui_status("warn", "Reorder cancelled - restored previous order.")
         raise
     if not committed:
-        rollback_reorder_backups(backups)
+        rollback_world_pack_updates(changes)
         ui_status("warn", "Reorder discarded. Restored previous order.")
     else:
         ui_status("ok", "Reorder committed.")
@@ -754,7 +758,10 @@ def uninstall_addon_flow(server_dir: Path, world_dir: Optional[Path] = None, for
         print(f"\n  {ui_badge(str(i), 'danger')} {c_bold(addon_group_label(group))}")
         for pack in group["packs"]:
             kind_tag = "BP" if pack["kind"] == "bp" else "RP"
-            rel_path = Path(pack["path"]).relative_to(server_dir) if Path(pack["path"]).is_relative_to(server_dir) else pack["path"]
+            try:
+                rel_path = Path(pack["path"]).relative_to(server_dir)
+            except ValueError:
+                rel_path = pack["path"]
             print(f"     {ui_badge(kind_tag, 'info' if kind_tag == 'RP' else 'accent')}  {c_gray(str(rel_path))}")
 
     confirm = ask(f"\nType {c_bold('DELETE')} to confirm, or press Enter to cancel")
@@ -764,71 +771,69 @@ def uninstall_addon_flow(server_dir: Path, world_dir: Optional[Path] = None, for
 
     worlds_dir = server_dir / "worlds"
     existing_worlds = visible_folders(worlds_dir)
+    from bdsAddonInstaller.core.world import read_pack_list
+    for existing_world in existing_worlds:
+        for file_name in ("world_behavior_packs.json", "world_resource_packs.json"):
+            config_path = existing_world / file_name
+            if config_path.exists():
+                read_pack_list(config_path, strict=True)
 
     total = len(to_remove)
     total_addons = len(selected_groups)
-    removed_names = []
-
     action_label = "Deleting" if force_delete else "Removing"
     print(c_divider(f"{action_label} {plural(total_addons, 'addon')} ({plural(total, 'folder')})"))
     moved_backups = []
     config_changes = []
+    updates = world_pack_removal_updates(
+        existing_worlds, to_remove, server_dir, [pack["path"] for pack in to_remove]
+    )
 
-    def _track_uninstall_change(path, b_path):
-        config_changes.append((path, b_path))
-
-    try:
+    def move_or_delete_folders():
         for idx, pack in enumerate(to_remove, 1):
             pack_path = Path(pack["path"])
             kind_label = "RP" if pack["kind"] == "rp" else "BP"
             backup = uninstall_backup_path(server_dir, pack_path, pack["kind"])
-
             print(f"\n  {ui_badge(f'{idx}/{total}', 'accent')} {c_bold(pack['name'])} {ui_badge(kind_label, 'info')}")
-            try:
-                folder_display = str(pack_path.relative_to(server_dir))
-            except ValueError:
-                folder_display = str(pack_path)
-            ui_kv("Folder", folder_display)
-            if not force_delete:
+            if DRY_RUN:
+                ui_status("warn", f"Dry-run: folder would be {delete_label}.")
+                continue
+            if not pack_path.exists():
+                continue
+            if force_delete:
+                log.info("Permanently delete: %s", pack_path)
+                shutil.rmtree(pack_path)
+                ui_status("ok", "Folder deleted.")
+            else:
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                log.info("Move to backup: %s -> %s", pack_path, backup)
+                moved_backups.append((pack_path, backup))
+                shutil.move(str(pack_path), str(backup))
+                ui_status("ok", "Moved to backup.")
+
+    try:
+        if force_delete:
+            config_changes = write_world_pack_updates(updates, DRY_RUN)
+            move_or_delete_folders()
+        else:
+            move_or_delete_folders()
+            config_changes = write_world_pack_updates(updates, DRY_RUN)
+        if config_changes:
+            ui_status("ok", f"Removed stale references from {plural(len(config_changes), 'world config file')}.")
+    except BaseException as e:
+        ui_status("err", f"Uninstall error: {e}.")
+        if force_delete:
+            log.error("Permanent deletion failed after world references were removed; keeping JSON changes.")
+            ui_status("warn", "Permanent deletion partially completed. World references remain removed.")
+        else:
+            ui_status("warn", "Rolling back changes...")
+            rollback_world_pack_updates(config_changes)
+            for pack_path, backup in reversed(moved_backups):
                 try:
-                    backup_display = str(backup.relative_to(pkg_dir.parent))
-                except ValueError:
-                    backup_display = str(backup)
-                ui_kv("Backup", backup_display)
-
-            if not DRY_RUN and pack_path.exists():
-                if force_delete:
-                    log.info("Permanently delete: %s", pack_path)
-                    shutil.rmtree(pack_path)
-                    ui_status("ok", "Folder deleted.")
-                else:
-                    backup.parent.mkdir(parents=True, exist_ok=True)
-                    log.info("Move to backup: %s -> %s", pack_path, backup)
-                    shutil.move(str(pack_path), str(backup))
-                    moved_backups.append((pack_path, backup))
-                    ui_status("ok", f"Moved to backup.")
-            elif DRY_RUN:
-                if force_delete:
-                    ui_status("warn", f"Dry-run: folder would be {delete_label}.")
-                else:
-                    ui_status("warn", f"Dry-run: would be moved to backup.")
-
-            cleaned_worlds = 0
-            for w in existing_worlds:
-                if disable_pack_in_world(w, pack, _track_uninstall_change, DRY_RUN):
-                    cleaned_worlds += 1
-            if cleaned_worlds > 0:
-                ui_status("ok", f"Removed from {plural(cleaned_worlds, 'world')}.")
-
-            removed_names.append(f"[{kind_label}] {pack['name']}")
-    except Exception as e:
-        ui_status("err", f"Uninstall error: {e}. Rolling back changes...")
-        for path, backup in reversed(config_changes):
-            rollback_path(path, backup)
-        for pack_path, backup in reversed(moved_backups):
-            if backup.exists() and not pack_path.exists():
-                shutil.move(str(backup), str(pack_path))
-                ui_status("warn", f"Restored folder: {pack_path}")
+                    if backup.exists() and not pack_path.exists():
+                        shutil.move(str(backup), str(pack_path))
+                        ui_status("warn", f"Restored folder: {pack_path}")
+                except BaseException as rollback_error:
+                    log.error("Cannot restore folder %s: %s", pack_path, rollback_error)
         raise
 
     ui_panel("Uninstall complete", [

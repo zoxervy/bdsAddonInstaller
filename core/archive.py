@@ -7,6 +7,8 @@ import os
 import shutil
 import sys
 import tarfile
+import tempfile
+import unicodedata
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
@@ -23,7 +25,8 @@ from .manifest import (
     manifest_display_name, manifest_kind_label, manifest_version_label,
     parse_json_string, safe_folder_component,
     title_for_pack, version_array,
-    manifest_module_types, validate_uuid, manifest_dependencies, dependency_status, format_version
+    manifest_module_types, validate_uuid, validate_manifest_structure, validate_bedrock_version,
+    manifest_dependencies, dependency_status, format_version, uuid_key,
 )
 from .transaction import safe_child_path, is_within_dir
 from .world import pack_folder_name, unique_pack_dest
@@ -33,6 +36,35 @@ log = logging.getLogger("bedrock_addon")
 PACK_EXTS = {".mcpack", ".mcaddon", ".mctemplate", ".zip"}
 TAR_EXTS = {".tar.gz", ".tgz", ".tar.bz2"}
 MAX_ARCHIVE_MB = 500
+MAX_ARCHIVE_BYTES = MAX_ARCHIVE_MB * 1024 * 1024
+MAX_ARCHIVE_FILES = 10_000
+MAX_COMPRESSION_RATIO = 100
+MAX_NESTED_ARCHIVE_DEPTH = 10
+_WINDOWS_RESERVED_NAMES = {
+    "con", "prn", "aux", "nul",
+    *(f"com{index}" for index in range(1, 10)),
+    *(f"lpt{index}" for index in range(1, 10)),
+}
+_WINDOWS_ILLEGAL_CHARS = set('<>:"|?*')
+
+
+class ExtractionBudget:
+    """Aggregate limits for a root archive and all extracted nested archives."""
+    def __init__(self, limit_bytes: int = MAX_ARCHIVE_BYTES, max_files: int = MAX_ARCHIVE_FILES):
+        self.limit_bytes = limit_bytes
+        self.max_files = max_files
+        self.used_bytes = 0
+        self.file_count = 0
+
+    def reserve(self, size: int, label: str) -> None:
+        if size < 0 or size > self.limit_bytes:
+            raise RuntimeError(f"Archive member exceeds size limit: {label}")
+        if self.used_bytes + size > self.limit_bytes:
+            raise RuntimeError(f"Archive extraction exceeds total size limit: {label}")
+        if self.file_count >= self.max_files:
+            raise RuntimeError(f"Archive extraction exceeds file limit: {label}")
+        self.used_bytes += size
+        self.file_count += 1
 
 
 def is_tar_file(path: Path) -> bool:
@@ -61,77 +93,90 @@ def parse_manifest_bytes(source_label: str, data: bytes):
     try:
         raw = data.decode("utf-8-sig", errors="replace")
         manifest = parse_json_string(raw)
-        if not isinstance(manifest, dict):
-            raise ValueError(f"Manifest must be a JSON object, got {type(manifest).__name__}")
-        return manifest
+        return validate_manifest_structure(manifest, source_label)
     except Exception as e:
         ui_status("warn", f"Skip invalid manifest: {source_label} ({e})")
         log.warning("Skip invalid manifest %s: %s", source_label, e)
         return None
 
 
-def load_manifests_from_zip_file(zip_file: zipfile.ZipFile, archive_label: str):
+def _bounded_read(stream, size: int, label: str) -> bytes:
+    if size < 0 or size > MAX_ARCHIVE_BYTES:
+        raise RuntimeError(f"Archive member exceeds size limit: {label}")
+    data = stream.read(size + 1)
+    if len(data) > size or len(data) > MAX_ARCHIVE_BYTES:
+        raise RuntimeError(f"Archive member exceeds declared size: {label}")
+    return data
+
+
+def load_manifests_from_zip_file(zip_file: zipfile.ZipFile, archive_label: str, depth: int = 0, max_depth: int = 10):
     manifests = []
     for member in zip_file.infolist():
-        if member.is_dir():
+        if normalized_zip_member_name(member.filename).endswith("/"):
             continue
         path = zip_member_path(member.filename)
         if path.name.lower() == "manifest.json":
-            manifest = parse_manifest_bytes(f"{archive_label}!{member.filename}", zip_file.read(member))
+            with zip_file.open(member) as stream:
+                manifest = parse_manifest_bytes(
+                    f"{archive_label}!{member.filename}",
+                    _bounded_read(stream, member.file_size, member.filename),
+                )
             if manifest:
                 manifests.append((member.filename, manifest))
-        elif is_pack_name(member.filename):
+        elif is_pack_name(member.filename) and depth < max_depth:
             try:
-                nested_bytes = zip_file.read(member)
-                nested_manifests = load_manifests_from_archive_bytes(
-                    f"{archive_label}!{member.filename}", member.filename, nested_bytes
-                )
-                manifests.extend(nested_manifests)
+                with zip_file.open(member) as stream:
+                    nested_bytes = _bounded_read(stream, member.file_size, member.filename)
+                manifests.extend(load_manifests_from_archive_bytes(
+                    f"{archive_label}!{member.filename}", member.filename, nested_bytes, depth + 1, max_depth
+                ))
             except Exception as e:
                 log.warning("Skip nested archive in %s!%s: %s", archive_label, member.filename, e)
     return manifests
 
 
-def load_manifests_from_tar_file(tar: tarfile.TarFile, archive_label: str):
+def load_manifests_from_tar_file(tar: tarfile.TarFile, archive_label: str, depth: int = 0, max_depth: int = 10):
     manifests = []
     for member in tar.getmembers():
         if not member.isfile():
             continue
         path = zip_member_path(member.name)
         if path.name.lower() == "manifest.json":
-            f = tar.extractfile(member)
-            if f:
-                manifest = parse_manifest_bytes(f"{archive_label}!{member.name}", f.read())
+            stream = tar.extractfile(member)
+            if stream:
+                manifest = parse_manifest_bytes(
+                    f"{archive_label}!{member.name}", _bounded_read(stream, member.size, member.name)
+                )
                 if manifest:
                     manifests.append((member.name, manifest))
-        elif is_pack_name(member.name):
-            f = tar.extractfile(member)
-            if f:
-                nested_manifests = load_manifests_from_archive_bytes(
-                    f"{archive_label}!{member.name}", member.name, f.read()
-                )
-                manifests.extend(nested_manifests)
+        elif is_pack_name(member.name) and depth < max_depth:
+            try:
+                stream = tar.extractfile(member)
+                if stream:
+                    nested_manifests = load_manifests_from_archive_bytes(
+                        f"{archive_label}!{member.name}", member.name,
+                        _bounded_read(stream, member.size, member.name), depth + 1, max_depth,
+                    )
+                    manifests.extend(nested_manifests)
+            except Exception as error:
+                log.warning("Skip nested archive in %s!%s: %s", archive_label, member.name, error)
     return manifests
 
 
-def load_manifests_from_archive_bytes(archive_label: str, source_name: str, data: bytes):
+def load_manifests_from_archive_bytes(archive_label: str, source_name: str, data: bytes, depth: int = 0, max_depth: int = 10):
+    if len(data) > MAX_ARCHIVE_BYTES or depth > max_depth:
+        raise RuntimeError(f"Nested archive limit exceeded: {archive_label}")
     if is_tar_file(Path(source_name)):
-        try:
-            with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
-                return load_manifests_from_tar_file(tar, archive_label)
-        except Exception as e:
-            log.warning("Cannot read tar bytes %s: %s", archive_label, e)
-            return []
-    try:
-        with zipfile.ZipFile(io.BytesIO(data)) as zf:
-            return load_manifests_from_zip_file(zf, archive_label)
-    except Exception as e:
-        log.warning("Cannot read zip bytes %s: %s", archive_label, e)
-        return []
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
+            return load_manifests_from_tar_file(tar, archive_label, depth, max_depth)
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        return load_manifests_from_zip_file(zf, archive_label, depth, max_depth)
 
 
 def load_manifests_from_archive(archive_path: Path):
     archive_path = Path(archive_path).expanduser().resolve()
+    if archive_path.stat().st_size > MAX_ARCHIVE_BYTES:
+        raise RuntimeError(f"Archive exceeds size limit: {archive_path.name}")
     if is_tar_file(archive_path):
         with tarfile.open(archive_path, mode="r:*") as tar:
             return load_manifests_from_tar_file(tar, archive_path.name)
@@ -139,34 +184,35 @@ def load_manifests_from_archive(archive_path: Path):
         return load_manifests_from_zip_file(zf, archive_path.name)
 
 
-def process_nested_archives(directory: Path, max_depth: int = 10) -> None:
-    """Find and extract archive files inside a directory recursively."""
-    found_any = True
+def process_nested_archives(directory: Path, max_depth: int = MAX_NESTED_ARCHIVE_DEPTH, budget: Optional[ExtractionBudget] = None) -> None:
+    """Extract nested archives with one shared resource budget."""
     nested_count = 0
-    failed: set[Path] = set()
-    while found_any:
-        if nested_count >= max_depth:
-            log.warning("Nested archive depth limit reached (%d). Stop.", max_depth)
-            break
-        found_any = False
-        log.info("Scan nested archives: %s", directory)
-        for path in list(directory.rglob("*")):
-            if path.is_file() and is_pack_file(path) and path not in failed:
-                dest_dir = path.parent / f"_extracted_{path.stem}"
-                log.info("Extracting nested archive: %s -> %s", path.name, dest_dir.name)
-                try:
-                    if is_tar_file(path):
-                        safe_extract_tar(path, dest_dir)
-                    else:
-                        safe_extract(path, dest_dir)
-                    path.unlink()
-                    nested_count += 1
-                    found_any = True
-                    break
-                except Exception as e:
-                    log.warning("Failed to extract nested archive %s: %s", path.name, e)
-                    failed.add(path)
-    if nested_count > 0:
+    budget = budget or ExtractionBudget()
+
+    def extract_level(root: Path, depth: int) -> None:
+        nonlocal nested_count
+        archives = [path for path in root.iterdir() if path.is_file() and is_pack_file(path)]
+        for path in archives:
+            if depth > max_depth:
+                raise RuntimeError(f"Nested archive depth limit exceeded: {path.name}")
+            dest_dir = Path(tempfile.mkdtemp(prefix=".bds-addon-extract-", dir=path.parent))
+            log.info("Extracting nested archive: %s -> %s", path.name, dest_dir.name)
+            try:
+                if is_tar_file(path):
+                    safe_extract_tar(path, dest_dir, budget)
+                else:
+                    safe_extract(path, dest_dir, budget)
+                path.unlink()
+                nested_count += 1
+                extract_level(dest_dir, depth + 1)
+            except Exception:
+                shutil.rmtree(dest_dir, ignore_errors=True)
+                raise
+        for child in [path for path in root.iterdir() if path.is_dir() and not path.name.startswith(".bds-addon-extract-")]:
+            extract_level(child, depth)
+
+    extract_level(directory, 1)
+    if nested_count:
         ui_status("ok", f"{plural(nested_count, 'sub-pack')} extracted.")
 
 
@@ -183,36 +229,100 @@ def temp_extract_dir(archive: Path) -> Path:
     return dest
 
 
-def extract_archive_to_temp(archive: Path) -> Path:
+def extract_archive_to_temp(archive: Path, budget: Optional[ExtractionBudget] = None) -> Path:
     """Extract archive (zip or tar) to a temp directory and return its path."""
     tmp = temp_extract_dir(archive)
+    budget = budget or ExtractionBudget()
     log.info("Prepare temp: %s", tmp)
-    if is_tar_file(archive):
-        log.info("Extract tar: %s", archive.name)
-        safe_extract_tar(archive, tmp)
-    else:
-        log.info("Extract zip: %s", archive.name)
-        safe_extract(archive, tmp)
+    try:
+        if is_tar_file(archive):
+            log.info("Extract tar: %s", archive.name)
+            safe_extract_tar(archive, tmp, budget)
+        else:
+            log.info("Extract zip: %s", archive.name)
+            safe_extract(archive, tmp, budget)
+        process_nested_archives(tmp, budget=budget)
+        return tmp
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
 
-    process_nested_archives(tmp)
-    return tmp
+
+def _is_zip_symlink(member: zipfile.ZipInfo) -> bool:
+    return (member.external_attr >> 16) & 0o170000 == 0o120000
 
 
-def safe_extract(archive_path: Path, dest_dir: Path) -> None:
+def _validated_member_path(name: str, dest_dir: Path) -> tuple[Path, tuple[str, ...]]:
+    normalized = normalized_zip_member_name(name)
+    path = PurePosixPath(normalized)
+    if path.is_absolute() or not path.parts:
+        raise RuntimeError(f"Unsafe archive member path: {name}")
+    parts = path.parts
+    for part in parts:
+        device_name = part.split(".", 1)[0].casefold()
+        if (
+            not part
+            or part in {".", ".."}
+            or part[-1] in {".", " "}
+            or any(ord(char) < 32 or char in _WINDOWS_ILLEGAL_CHARS for char in part)
+            or device_name in _WINDOWS_RESERVED_NAMES
+        ):
+            raise RuntimeError(f"Unsafe archive member path: {name}")
+    target = dest_dir.joinpath(*parts)
+    if not is_within_dir(dest_dir, target):
+        raise RuntimeError(f"Path traversal blocked: {name}")
+    canonical = tuple(unicodedata.normalize("NFC", part).casefold() for part in parts)
+    return target, canonical
+
+
+def _preflight_members(members, dest_dir: Path, get_name, is_dir, is_file, get_size, get_compressed_size, budget: ExtractionBudget):
+    prepared = []
+    destinations = {}
+    for member in members:
+        name = get_name(member)
+        target, canonical = _validated_member_path(name, dest_dir)
+        if canonical in destinations:
+            raise RuntimeError(f"Archive member collision: {name}")
+        for length in range(1, len(canonical)):
+            parent = canonical[:length]
+            if parent in destinations and not destinations[parent][1]:
+                raise RuntimeError(f"Archive file/directory collision: {name}")
+        if not is_dir(member) and not is_file(member):
+            raise RuntimeError(f"Unsupported archive member blocked: {name}")
+        if is_file(member):
+            size = get_size(member)
+            compressed = get_compressed_size(member)
+            if compressed is not None:
+                if compressed == 0 and size:
+                    raise RuntimeError(f"Unsafe archive compression ratio: {name}")
+                if compressed and size / compressed > MAX_COMPRESSION_RATIO:
+                    raise RuntimeError(f"Unsafe archive compression ratio: {name}")
+            budget.reserve(size, name)
+        else:
+            budget.reserve(0, name)
+        destinations[canonical] = (target, is_dir(member))
+        prepared.append((member, target))
+    for canonical, (_, directory) in destinations.items():
+        if not directory and any(other[:len(canonical)] == canonical and len(other) > len(canonical) for other in destinations):
+            raise RuntimeError("Archive file/directory collision")
+    return prepared
+
+
+def safe_extract(archive_path: Path, dest_dir: Path, budget: Optional[ExtractionBudget] = None) -> None:
     dest_dir = dest_dir.resolve()
+    budget = budget or ExtractionBudget()
     with zipfile.ZipFile(archive_path, "r") as zip_ref:
-        total_size = sum(zinfo.file_size for zinfo in zip_ref.infolist())
-        total_mb = total_size / (1024 * 1024)
-        if total_mb > MAX_ARCHIVE_MB:
-            raise RuntimeError(f"Archive exceeds size limit ({total_mb:.1f} MB > {MAX_ARCHIVE_MB} MB): {archive_path.name}")
-
         members = zip_ref.infolist()
-        for member in members:
-            rel_path = zip_member_path(member.filename)
-            target = dest_dir.joinpath(*rel_path.parts)
-            if not is_within_dir(dest_dir, target):
-                raise RuntimeError(f"Path traversal blocked: {member.filename}")
-            if member.is_dir():
+        if any(_is_zip_symlink(member) for member in members):
+            raise RuntimeError(f"Unsupported zip symlink blocked: {archive_path.name}")
+        prepared = _preflight_members(
+            members, dest_dir, lambda member: member.filename,
+            lambda member: normalized_zip_member_name(member.filename).endswith("/"),
+            lambda member: not normalized_zip_member_name(member.filename).endswith("/"),
+            lambda member: member.file_size, lambda member: member.compress_size, budget,
+        )
+        for member, target in prepared:
+            if normalized_zip_member_name(member.filename).endswith("/"):
                 target.mkdir(parents=True, exist_ok=True)
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -220,24 +330,34 @@ def safe_extract(archive_path: Path, dest_dir: Path) -> None:
                     shutil.copyfileobj(src, dst)
 
 
-def safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
+def _validate_tar_compression_ratio(archive_path: Path, members) -> None:
+    compressed_size = archive_path.stat().st_size
+    uncompressed_size = sum(member.size for member in members if member.isfile())
+    if uncompressed_size and (not compressed_size or uncompressed_size > compressed_size * MAX_COMPRESSION_RATIO):
+        raise RuntimeError(f"Unsafe archive compression ratio: {archive_path.name}")
+
+
+def safe_extract_tar(archive_path: Path, dest_dir: Path, budget: Optional[ExtractionBudget] = None) -> None:
     dest_dir = dest_dir.resolve()
+    budget = budget or ExtractionBudget()
     with tarfile.open(archive_path, mode="r:*") as tar:
-        total_size = sum(member.size for member in tar.getmembers() if member.isfile())
-        total_mb = total_size / (1024 * 1024)
-        if total_mb > MAX_ARCHIVE_MB:
-            raise RuntimeError(f"Archive exceeds size limit ({total_mb:.1f} MB > {MAX_ARCHIVE_MB} MB): {archive_path.name}")
-
-        for member in tar.getmembers():
-            rel_path = zip_member_path(member.name)
-            target = dest_dir.joinpath(*rel_path.parts)
-            if not is_within_dir(dest_dir, target):
-                raise RuntimeError(f"Path traversal blocked in tar: {member.name}")
-
-        if sys.version_info >= (3, 12):
-            tar.extractall(path=dest_dir, filter="data")
-        else:
-            tar.extractall(path=dest_dir)  # nosec B202 — paths pre-validated above
+        members = tar.getmembers()
+        _validate_tar_compression_ratio(archive_path, members)
+        prepared = _preflight_members(
+            members, dest_dir, lambda member: member.name, lambda member: member.isdir(),
+            lambda member: member.isfile(), lambda member: member.size,
+            lambda member: None, budget,
+        )
+        for member, target in prepared:
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            source = tar.extractfile(member)
+            if source is None:
+                raise RuntimeError(f"Cannot read tar member: {member.name}")
+            with source, open(target, "wb") as output:
+                shutil.copyfileobj(source, output)
 
 
 def list_archives(search_dirs) -> list:
@@ -258,7 +378,7 @@ def archive_installed_hint(archive: Path, installed_keys) -> str:
     try:
         pack_keys = []
         for _, manifest in load_manifests_from_archive(archive):
-            pack_id = manifest.get("header", {}).get("uuid")
+            pack_id = uuid_key(manifest.get("header", {}).get("uuid"))
             if not pack_id:
                 continue
             for kind in detect_pack_kinds(manifest):
@@ -284,7 +404,7 @@ def build_archive_hints(candidates, server_dir, world_dir=None):
     else:
         from .world import get_installed_addons
         installed_keys = {
-            (pack.get("pack_id"), pack.get("kind"))
+            (uuid_key(pack.get("pack_id")), pack.get("kind"))
             for pack in get_installed_addons(server_dir)
             if pack.get("pack_id") and pack.get("kind")
         }
@@ -366,7 +486,7 @@ def manifest_pack_records(archive_path: Path, items, server_dir: Path, claimed_r
         claimed_records = []
     for manifest_name, manifest in items:
         header = manifest.get("header", {})
-        pack_id = header.get("uuid")
+        pack_id = uuid_key(header.get("uuid"))
         if not pack_id:
             continue
         kinds = detect_pack_kinds(manifest)
@@ -417,7 +537,7 @@ def build_archive_batch_context(archives, server_dir: Path) -> dict:
         all_records.extend(manifest_pack_records(archive_path, items, server_dir, claimed_records))
         for _, manifest in items:
             header = manifest.get("header", {})
-            pack_id = header.get("uuid")
+            pack_id = uuid_key(header.get("uuid"))
             kinds = detect_pack_kinds(manifest)
             if pack_id and kinds:
                 selected_packs.append({"pack_id": pack_id, "version": header.get("version")})
@@ -433,8 +553,8 @@ def build_archive_batch_context(archives, server_dir: Path) -> dict:
         "all_records": all_records,
         "available_ids": set(available_versions),
         "available_versions": available_versions,
-        "selected_ids": {pack["pack_id"] for pack in selected_packs},
-        "server_ids": {pack.get("pack_id") for pack in server_packs if pack.get("pack_id")},
+        "selected_ids": {uuid_key(pack["pack_id"]) for pack in selected_packs},
+        "server_ids": {uuid_key(pack.get("pack_id")) for pack in server_packs if pack.get("pack_id")},
         "bp_count": bp_count,
         "rp_count": rp_count,
         "dependencies": dependencies,
@@ -454,7 +574,7 @@ def scan_install_conflicts(archives, server_dir: Path, batch_context: dict, worl
         archive_path = Path(archive).expanduser().resolve()
         records = manifest_pack_records(archive_path, archive_items.get(archive_path, []), server_dir, claimed_records)
         for record in records:
-            key = (record["pack_id"], record["kind"])
+            key = (uuid_key(record["pack_id"]), record["kind"])
             installed_pack = index["by_key"].get(key)
             if installed_pack:
                 conflicts.append({
@@ -634,12 +754,13 @@ def print_install_conflicts(conflicts) -> None:
 
 def validate_install_manifest(manifest: dict, context: str) -> bool:
     """Validate installable manifest fields before filesystem changes begin."""
+    validate_manifest_structure(manifest, context)
     kinds = detect_pack_kinds(manifest)
     if not kinds:
         return False
-    header = manifest.get("header", {})
+    header = manifest["header"]
     validate_uuid(header.get("uuid"), context=context)
-    version_array(header.get("version"))
+    validate_bedrock_version(header.get("version"), context=context)
     return True
 
 def dry_run_install_manifest(manifest_name: str, manifest: dict, server_dir: Path, source_name=None, claimed_records=None):

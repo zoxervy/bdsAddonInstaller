@@ -12,7 +12,8 @@ from ..ui.terminal import (
 )
 from .manifest import (
     load_json, load_manifest, manifest_display_name, version_array, clean_pack_title,
-    clean_name, safe_folder_component, title_for_pack, manifest_version_label, safe_world_name
+    clean_name, safe_folder_component, title_for_pack, manifest_version_label, safe_world_name,
+    uuid_key,
 )
 from .transaction import safe_child_path, write_text, rollback_path, visible_folders
 
@@ -23,7 +24,7 @@ def save_json_safe_with_backup(path: Path, data, dry_run: bool = False):
     """Write JSON data to path, creating a backup of the existing file first."""
     import json as _json
     text = _json.dumps(data, indent=2) + "\n"
-    write_text(path, text, dry_run=dry_run)
+    return write_text(path, text, dry_run=dry_run)
 
 
 _EXACT_BUILTIN_NAMES = {
@@ -67,8 +68,13 @@ def get_installed_addons(server_dir: Path, world_dir: Optional[Path] = None) -> 
                 continue
             try:
                 manifest = load_manifest(manifest_path)
-                header = manifest.get("header", {})
-                uuid = header.get("uuid")
+                header = manifest.get("header")
+                if not isinstance(header, dict):
+                    continue
+                uuid = uuid_key(header.get("uuid"))
+                if uuid and (uuid, kind) in seen_keys:
+                    log.warning("Skip duplicate installed pack UUID %s (%s): %s", uuid, kind, pack_dir)
+                    continue
                 installed.append({
                     "path": pack_dir,
                     "name": manifest_display_name(pack_dir, manifest),
@@ -104,12 +110,10 @@ def get_installed_addons(server_dir: Path, world_dir: Optional[Path] = None) -> 
                     continue
                 try:
                     manifest = load_manifest(manifest_path)
-                    if not isinstance(manifest, dict):
+                    header = manifest.get("header") if isinstance(manifest, dict) else None
+                    if not isinstance(header, dict):
                         continue
-                    header = manifest.get("header", {})
-                    uuid = header.get("uuid")
-                    if uuid and (uuid, kind) in seen_keys:
-                        continue  # already indexed from global
+                    uuid = uuid_key(header.get("uuid"))
                     installed.append({
                         "path": pack_dir,
                         "name": manifest_display_name(pack_dir, manifest),
@@ -119,8 +123,6 @@ def get_installed_addons(server_dir: Path, world_dir: Optional[Path] = None) -> 
                         "location": "Local / Embedded in World",
                         "world_dir": w_dir,
                     })
-                    if uuid:
-                        seen_keys.add((uuid, kind))
                 except Exception as e:
                     log.warning("Failed to read world-local manifest %s: %s", manifest_path, e)
 
@@ -157,9 +159,12 @@ def find_installed_pack_path(server_dir: Path, pack_id: str, kind: str, world_di
                 continue
             try:
                 manifest = load_manifest(manifest_path)
+                header = manifest.get("header")
+                if not isinstance(header, dict):
+                    continue
             except Exception:
                 continue
-            if manifest.get("header", {}).get("uuid") == pack_id:
+            if uuid_key(header.get("uuid")) == uuid_key(pack_id):
                 return pack_dir
 
     # Fallback to world-local folder
@@ -181,9 +186,12 @@ def find_installed_pack_path(server_dir: Path, pack_id: str, kind: str, world_di
                 continue
             try:
                 manifest = load_manifest(manifest_path)
+                header = manifest.get("header")
+                if not isinstance(header, dict):
+                    continue
             except Exception:
                 continue
-            if manifest.get("header", {}).get("uuid") == pack_id:
+            if uuid_key(header.get("uuid")) == uuid_key(pack_id):
                 return pack_dir
     return None
 
@@ -200,9 +208,11 @@ def find_world_local_pack_path(world_dir: Path, pack_id: str, kind: str):
             continue
         try:
             manifest = load_json(manifest_path)
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("header"), dict):
+                continue
         except Exception:
             continue
-        if manifest.get("header", {}).get("uuid") == pack_id:
+        if uuid_key(manifest["header"].get("uuid")) == uuid_key(pack_id):
             return pack_dir
     return None
 
@@ -262,15 +272,23 @@ def world_pack_paths(world_dir: Path):
     }
 
 
-def read_pack_list(path: Path) -> list:
+def read_pack_list(path: Path, strict: bool = False) -> list:
     if not path.exists():
         return []
     try:
         data = load_json(path)
-        if isinstance(data, list):
-            return [str_or_dict for str_or_dict in data if isinstance(str_or_dict, dict)]
-        return []
+        if not isinstance(data, list):
+            raise ValueError("root must be a JSON array")
+        if strict and any(not isinstance(entry, dict) for entry in data):
+            raise ValueError("every pack entry must be a JSON object")
+        entries = [entry for entry in data if isinstance(entry, dict)]
+        for entry in entries:
+            if entry.get("pack_id"):
+                entry["pack_id"] = uuid_key(entry["pack_id"])
+        return entries
     except Exception as e:
+        if strict:
+            raise RuntimeError(f"Cannot safely update pack JSON {path}: {e}") from e
         log.warning("Cannot read pack JSON %s: %s", path, e)
         return []
 
@@ -291,13 +309,66 @@ def read_world_config_uuids(world_dir: Path) -> set:
     return get_world_enabled_pack_ids(world_dir)
 
 
+def rollback_world_pack_updates(changes) -> list:
+    """Best-effort rollback for a committed set of world pack JSON files."""
+    failures = []
+    for path, backup in reversed(list(changes)):
+        try:
+            rollback_path(path, backup)
+        except BaseException as error:
+            failures.append((path, error))
+            log.warning("World pack rollback failed for %s: %s", path, error)
+    return failures
+
+
+def write_world_pack_updates(updates: dict[Path, list], dry_run: bool = False) -> list:
+    """Write changed BP/RP JSON files as one rollback-capable operation."""
+    changes = []
+    serialized = {}
+    for path, entries in updates.items():
+        if path.exists():
+            read_pack_list(path, strict=True)
+        serialized[path] = json.dumps(entries, indent=2) + "\n"
+    if dry_run:
+        return changes
+    try:
+        for path, text in serialized.items():
+            write_text(path, text, on_prepared=lambda backup, target=path: changes.append((target, backup)))
+        return changes
+    except BaseException:
+        rollback_world_pack_updates(changes)
+        raise
+
+
+def apply_world_pack_state(world_dir: Path, enable_records: list, disable_targets: set, dry_run: bool = False) -> list:
+    """Apply a BP/RP toggle result atomically at the operation level."""
+    targets = {(uuid_key(pack_id), kind) for pack_id, kind in disable_targets}
+    updates = {}
+    for kind, path in world_pack_paths(world_dir).items():
+        existing = read_pack_list(path, strict=True) if path.exists() else []
+        updated = [
+            entry for entry in existing
+            if (uuid_key(entry.get("pack_id")), kind) not in targets
+        ]
+        existing_ids = {uuid_key(entry.get("pack_id")) for entry in updated}
+        for pack in enable_records:
+            pack_id = uuid_key(pack.get("pack_id"))
+            if pack.get("kind") == kind and pack_id and pack_id not in existing_ids:
+                updated.append({"pack_id": pack_id, "version": version_array(pack.get("version"))})
+                existing_ids.add(pack_id)
+        if updated != existing:
+            updates[path] = updated
+    return write_world_pack_updates(updates, dry_run)
+
+
 def unregister_from_world(world_dir: Path, target_tuples: set, dry_run: bool = False) -> int:
     changed_files = 0
     for kind, file_path in world_pack_paths(world_dir).items():
         if not file_path.exists():
             continue
-        entries = read_pack_list(file_path)
-        new_entries = [e for e in entries if (e.get("pack_id"), kind) not in target_tuples]
+        entries = read_pack_list(file_path, strict=True)
+        normalized_targets = {(uuid_key(pack_id), pack_kind) for pack_id, pack_kind in target_tuples}
+        new_entries = [e for e in entries if (uuid_key(e.get("pack_id")), kind) not in normalized_targets]
         if len(new_entries) != len(entries):
             log.info("Disabling %d items from %s", len(entries) - len(new_entries), file_path.name)
             if not dry_run:
@@ -310,15 +381,16 @@ def register_into_world(world_dir: Path, packs_to_enable: list, dry_run: bool = 
     paths = world_pack_paths(world_dir)
     changed_files = 0
     for kind, file_path in paths.items():
-        existing = read_pack_list(file_path)
+        existing = read_pack_list(file_path, strict=True)
         existing_ids = {item.get("pack_id") for item in existing}
         added = False
         for pack in packs_to_enable:
-            if pack["kind"] == kind and pack.get("pack_id") and pack.get("pack_id") not in existing_ids:
+            if pack["kind"] == kind and pack.get("pack_id") and uuid_key(pack["pack_id"]) not in existing_ids:
                 existing.append({
-                    "pack_id": pack["pack_id"],
+                    "pack_id": uuid_key(pack["pack_id"]),
                     "version": pack.get("version", [1, 0, 0])
                 })
+                existing_ids.add(uuid_key(pack["pack_id"]))
                 added = True
         if added:
             if not dry_run:
@@ -332,18 +404,19 @@ def set_world_enabled_packs(world_dir: Path, enable_pack_records: list, disable_
     from .manifest import version_array
     changed = False
     for kind, file_path in world_pack_paths(world_dir).items():
-        existing = read_pack_list(file_path) if file_path.exists() else []
+        existing = read_pack_list(file_path, strict=True) if file_path.exists() else []
         original = list(existing)
         # Remove disabled packs
         existing = [e for e in existing if e.get("pack_id") not in disable_pack_ids]
         # Append newly enabled packs
         existing_ids = {e.get("pack_id") for e in existing}
         for prec in enable_pack_records:
-            if prec.get("kind") == kind and prec.get("pack_id") not in existing_ids:
+            if prec.get("kind") == kind and uuid_key(prec.get("pack_id")) not in existing_ids:
                 existing.append({
-                    "pack_id": prec["pack_id"],
+                    "pack_id": uuid_key(prec["pack_id"]),
                     "version": version_array(prec.get("version"))
                 })
+                existing_ids.add(uuid_key(prec["pack_id"]))
         if existing != original:
             if not dry_run:
                 save_json_safe_with_backup(file_path, existing)
@@ -707,40 +780,41 @@ def split_combined_reorder_entries(entries):
 
 
 def rollback_reorder_backups(backups):
-    for path, backup in backups.items():
-        rollback_path(path, backup)
+    """Compatibility wrapper for older mapping-based reorder callers."""
+    changes = list(backups.items()) if isinstance(backups, dict) else backups
+    return rollback_world_pack_updates(changes)
 
 
 def save_combined_world_order(world_dir: Path, entries: list, dry_run: bool = False):
     paths = world_pack_paths(world_dir)
     split = split_combined_reorder_entries(entries)
-    backups = {}
-    if dry_run:
-        return backups
-    try:
-        for kind, path in paths.items():
-            if path.exists() or split[kind]:
-                backups[path] = write_text(path, json.dumps(split[kind], indent=2) + "\n")
-        return backups
-    except Exception as e:
-        rollback_reorder_backups(backups)
-        log.error("Reorder save failed: %s", e)
-        raise
+    updates = {
+        path: split[kind]
+        for kind, path in paths.items()
+        if path.exists() or split[kind]
+    }
+    return write_world_pack_updates(updates, dry_run)
+
+
+def _pack_source_scope(pack: dict) -> str:
+    world_dir = pack.get("world_dir")
+    return f"local:{Path(world_dir).resolve()}" if world_dir else "global"
 
 
 def group_uninstall_candidates(candidates: list):
     groups = {}
     for index, pack in enumerate(candidates):
-        key = addon_group_key_from_name(pack["name"], pack.get("pack_id") or pack["name"])
-        if key in groups and pack["kind"] in groups[key]["items"] and not any(
-            p.get("pack_id") == pack.get("pack_id") for p in groups[key]["packs"]
-        ):
-            key = f"{key}:{pack.get('pack_id')}"
+        title = addon_group_key_from_name(pack["name"], pack.get("pack_id") or pack["name"])
+        scope = _pack_source_scope(pack)
+        key = f"{title}:{scope}"
+        if key in groups and pack["kind"] in groups[key]["items"]:
+            key = f"{key}:{Path(pack['path']).resolve()}"
         group = groups.setdefault(key, {
             "names": [],
             "items": {},
             "packs": [],
             "order": index,
+            "source_scope": scope,
         })
         group["names"].append(addon_display_name(pack["name"]))
         group["items"][pack["kind"]] = pack
@@ -754,59 +828,69 @@ def group_uninstall_candidates(candidates: list):
     return sorted(result, key=lambda group: (group["order"], group["name"].lower()))
 
 
-def disable_pack_in_world(world_dir: Path, pack: dict, track_config_change=None, dry_run: bool = False):
-    if not pack.get("pack_id"):
-        return False
-
-    pack_world_dir = pack.get("world_dir")
-    if pack_world_dir and str(pack_world_dir.resolve()) != str(world_dir.resolve()):
-        return False
-
-    if not pack_world_dir:
-        folder_name = "resource_packs" if pack["kind"] == "rp" else "behavior_packs"
-        local_base = world_dir / folder_name
-        if local_base.exists():
-            for p_dir in local_base.iterdir():
-                if not p_dir.is_dir(): continue
-                manifest = p_dir / "manifest.json"
-                if manifest.exists():
-                    try:
-                        from .manifest import load_json
-                        m = load_json(manifest)
-                        if m.get("header", {}).get("uuid") == pack["pack_id"]:
-                            return False
-                    except Exception:
-                        pass
-
-    file_name = "world_resource_packs.json" if pack["kind"] == "rp" else "world_behavior_packs.json"
-    path = world_dir / file_name
-    if not path.exists():
-        return False
-    packs = read_pack_list(path)
-    original_len = len(packs)
-
-    from .manifest import version_array
-    pack_version = version_array(pack.get("version"))
-
-    new_packs = []
-    for p in packs:
-        if p.get("pack_id") != pack["pack_id"]:
-            new_packs.append(p)
-        else:
-            p_version = version_array(p.get("version"))
-            if p_version != pack_version:
-                new_packs.append(p)
-
-    if len(new_packs) < original_len:
-        log.info("Remove from %s: %s", path.name, pack["name"])
-        new_content = json.dumps(new_packs, indent=2) + "\n"
-        if not dry_run:
-            from .transaction import write_text
-            backup = write_text(path, new_content)
-            if track_config_change:
-                track_config_change(path, backup)
-        return True
+def pack_source_exists(server_dir: Path, world_dir: Path, pack_id: str, kind: str, excluded_paths=()) -> bool:
+    """Check whether a world can still load UUID/kind after selected folders vanish."""
+    excluded = {Path(path).resolve() for path in excluded_paths}
+    target_id = uuid_key(pack_id)
+    folder_name = "resource_packs" if kind == "rp" else "behavior_packs"
+    global_folders = [folder_name, f"development_{folder_name}"]
+    bases = [server_dir / name for name in global_folders] + [world_dir / folder_name]
+    for base in bases:
+        if not base.exists():
+            continue
+        for pack_dir in base.iterdir():
+            if not pack_dir.is_dir() or pack_dir.resolve() in excluded:
+                continue
+            manifest_path = pack_dir / "manifest.json"
+            if not manifest_path.exists():
+                continue
+            try:
+                manifest = load_manifest(manifest_path)
+                header = manifest.get("header")
+                if isinstance(header, dict) and uuid_key(header.get("uuid")) == target_id:
+                    return True
+            except Exception:
+                continue
     return False
+
+
+def world_pack_removal_updates(worlds, packs: list, server_dir: Path, excluded_paths=()) -> dict[Path, list]:
+    """Remove world references only when no selected UUID/kind source remains usable."""
+    excluded = [*excluded_paths, *(pack.get("path") for pack in packs if pack.get("path"))]
+    selected = {
+        (uuid_key(pack.get("pack_id")), pack.get("kind"))
+        for pack in packs
+        if pack.get("pack_id") and pack.get("kind") in {"bp", "rp"}
+    }
+    updates = {}
+    for world_dir in worlds:
+        for kind, path in world_pack_paths(world_dir).items():
+            if not path.exists():
+                continue
+            existing = read_pack_list(path, strict=True)
+            removable_ids = {
+                pack_id
+                for pack_id, selected_kind in selected
+                if selected_kind == kind
+                and not pack_source_exists(server_dir, world_dir, pack_id, kind, excluded)
+            }
+            updated = [entry for entry in existing if uuid_key(entry.get("pack_id")) not in removable_ids]
+            if updated != existing:
+                updates[path] = updated
+    return updates
+
+
+def disable_pack_in_world(world_dir: Path, pack: dict, track_config_change=None, dry_run: bool = False):
+    """Backward-compatible single-pack removal using UUID/kind identity."""
+    server_dir = world_dir.parent.parent
+    updates = world_pack_removal_updates([world_dir], [pack], server_dir, [pack.get("path", "")])
+    if not updates:
+        return False
+    changes = write_world_pack_updates(updates, dry_run)
+    if track_config_change:
+        for path, backup in changes:
+            track_config_change(path, backup)
+    return True
 
 def set_server_level_name(server_dir: Path, world_name: str, on_prepared=None):
     """Set server.properties level-name and register its rollback backup first."""
@@ -823,9 +907,7 @@ def set_server_level_name(server_dir: Path, world_name: str, on_prepared=None):
             new_lines.append(line)
     if not found:
         new_lines.append(f"level-name={world_name}")
-    backup = write_text(props, "\n".join(new_lines) + "\n")
-    if on_prepared is not None:
-        on_prepared(backup)
+    backup = write_text(props, "\n".join(new_lines) + "\n", on_prepared=on_prepared)
     return props, backup
 
 def template_world_default_name(src_world: Path) -> str:
@@ -875,10 +957,7 @@ def set_texturepack_required(server_dir, on_prepared=None):
     if not found:
         new_lines.append("texturepack-required=true")
     # Use consistent newlines (\n) for cross-platform compatibility
-    result = write_text(props, "\n".join(new_lines) + "\n")
-    if result and on_prepared:
-        on_prepared(result)
-    return result
+    return write_text(props, "\n".join(new_lines) + "\n", on_prepared=on_prepared)
 
 def imported_world_path(world):
     return world["path"] if isinstance(world, dict) else world
@@ -912,6 +991,7 @@ def import_world_as_new(
     record = {
         "path": dest,
         "backup": None,
+        "prepared": False,
         "action": "created",
         "source": src_world.name,
         "renamed_local_packs": [],
@@ -919,11 +999,11 @@ def import_world_as_new(
         "manual_level_name": False,
         "config_changes": [],
     }
-    if transaction_worlds is not None:
-        transaction_worlds.append(record)
-
     def track_world_backup(backup):
         record["backup"] = backup
+        record["prepared"] = True
+        if transaction_worlds is not None and record not in transaction_worlds:
+            transaction_worlds.append(record)
 
     safe_copytree(src_world, dest, track_world_backup)
     record["renamed_local_packs"] = normalize_world_local_pack_folders(dest, source_name)
@@ -964,6 +1044,7 @@ def import_world_replace(src_world: Path, existing_worlds, source_name=None, tra
     record = {
         "path": dest,
         "backup": None,
+        "prepared": False,
         "action": "replaced",
         "source": src_world.name,
         "renamed_local_packs": [],
@@ -971,11 +1052,11 @@ def import_world_replace(src_world: Path, existing_worlds, source_name=None, tra
         "manual_level_name": False,
         "config_changes": [],
     }
-    if transaction_worlds is not None:
-        transaction_worlds.append(record)
-
     def track_world_backup(backup):
         record["backup"] = backup
+        record["prepared"] = True
+        if transaction_worlds is not None and record not in transaction_worlds:
+            transaction_worlds.append(record)
 
     replace_copytree(src_world, dest, track_world_backup)
     record["renamed_local_packs"] = normalize_world_local_pack_folders(dest, source_name)

@@ -24,7 +24,12 @@ def strip_json_comments(text: str) -> str:
             return s
         return ""
     cleaned = re.sub(pattern, replacer, text, flags=re.MULTILINE | re.DOTALL)
-    cleaned = re.sub(r',\s*([}\]])', r'\1', cleaned)
+    trailing_pattern = r'("(?:\\.|[^"\\])*")|,\s*([}\]])'
+    cleaned = re.sub(
+        trailing_pattern,
+        lambda match: match.group(1) if match.group(1) is not None else match.group(2),
+        cleaned,
+    )
     return cleaned
 
 
@@ -98,14 +103,54 @@ def safe_world_name(name: str) -> str:
 
 
 def validate_uuid(uuid, context=""):
-    """Validate standard UUID format (8-4-4-4-12 hex)."""
+    """Validate and return a canonical UUID identity key."""
     label = f" in {context}" if context else ""
-    if not uuid or not UUID_RE.match(uuid):
+    if not isinstance(uuid, str) or not UUID_RE.match(uuid):
         raise RuntimeError(f"Invalid UUID{label}: {uuid!r}")
+    return uuid.lower()
+
+
+def uuid_key(value) -> str:
+    """Return a case-insensitive UUID comparison key."""
+    return str(value or "").lower()
+
+
+def validate_manifest_structure(manifest, context: str = "") -> dict:
+    """Validate the manifest shapes used by installer code before accessing them."""
+    label = f" in {context}" if context else ""
+    if not isinstance(manifest, dict):
+        raise RuntimeError(f"Manifest must be a JSON object{label}.")
+    header = manifest.get("header")
+    if not isinstance(header, dict):
+        raise RuntimeError(f"Manifest header must be a JSON object{label}.")
+    modules = manifest.get("modules")
+    if not isinstance(modules, list) or any(not isinstance(item, dict) for item in modules):
+        raise RuntimeError(f"Manifest modules must be a list of JSON objects{label}.")
+    dependencies = manifest.get("dependencies", [])
+    if not isinstance(dependencies, list) or any(not isinstance(item, dict) for item in dependencies):
+        raise RuntimeError(f"Manifest dependencies must be a list of JSON objects{label}.")
+    return manifest
+
+
+def validate_bedrock_version(version, context: str = "") -> list[int]:
+    """Require the exact three non-negative integer version format Bedrock writes."""
+    label = f" in {context}" if context else ""
+    if (
+        not isinstance(version, list)
+        or len(version) != 3
+        or any(not isinstance(part, int) or isinstance(part, bool) or part < 0 for part in version)
+    ):
+        raise RuntimeError(f"Manifest version must be three non-negative integers{label}: {version!r}")
+    return list(version)
 
 
 def manifest_module_types(manifest):
-    return [str(m.get("type", "unknown")) for m in manifest.get("modules", [])]
+    if not isinstance(manifest, dict):
+        return []
+    modules = manifest.get("modules")
+    if not isinstance(modules, list):
+        return []
+    return [str(module.get("type", "unknown")) for module in modules if isinstance(module, dict)]
 
 
 def detect_pack_kinds(manifest):
@@ -218,13 +263,15 @@ def format_version(version) -> str:
 
 
 def manifest_version_label(manifest: dict) -> str:
-    try:
-        version = version_array(manifest.get("header", {}).get("version"))
-        while len(version) > 1 and version[-1] == 0:
-            version.pop()
-        return format_version(version)
-    except Exception:
-        return format_version(manifest.get("header", {}).get("version"))
+    if not isinstance(manifest, dict):
+        return "unknown"
+    header = manifest.get("header")
+    if not isinstance(header, dict):
+        return "unknown"
+    version = version_array(header.get("version"))
+    while len(version) > 1 and version[-1] == 0:
+        version.pop()
+    return format_version(version)
 
 
 def read_lang_entries(path: Path) -> dict:
@@ -300,14 +347,23 @@ def resolve_pack_text(pack_dir: Path, text_key: str):
 
 def manifest_display_name(pack_dir: Path, manifest: dict) -> str:
     """Return localized pack name when manifest header.name is a text key."""
-    raw_name = manifest.get("header", {}).get("name") or pack_dir.name
+    header = manifest.get("header") if isinstance(manifest, dict) else None
+    raw_name = header.get("name") if isinstance(header, dict) else None
+    raw_name = raw_name if isinstance(raw_name, str) and raw_name else pack_dir.name
     resolved = resolve_pack_text(pack_dir, raw_name) or raw_name
     return strip_bedrock_formatting(resolved)
 
 
 def manifest_dependencies(manifest):
+    if not isinstance(manifest, dict):
+        return []
+    dependencies = manifest.get("dependencies")
+    if not isinstance(dependencies, list):
+        return []
     deps = []
-    for dep in manifest.get("dependencies", []):
+    for dep in dependencies:
+        if not isinstance(dep, dict):
+            continue
         uuid = dep.get("uuid")
         version = dep.get("version")
         if uuid:
@@ -327,7 +383,7 @@ def normalized_dependency_version(version):
 def pack_version_index(packs):
     index = {}
     for pack in packs:
-        pack_id = pack.get("pack_id")
+        pack_id = uuid_key(pack.get("pack_id"))
         if not pack_id:
             continue
         version = normalized_dependency_version(pack.get("version"))
@@ -336,7 +392,7 @@ def pack_version_index(packs):
 
 
 def dependency_status(dep, available_versions):
-    versions = available_versions.get(dep["uuid"])
+    versions = available_versions.get(uuid_key(dep["uuid"]))
     if not versions:
         return "missing"
     required = normalized_dependency_version(dep.get("version"))
